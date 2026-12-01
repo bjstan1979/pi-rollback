@@ -688,7 +688,7 @@ export function parseRollbackArgs(raw: string): RollbackArgs {
   const input = raw.trim();
   if (!input) return { count: 1 };
   if (input.startsWith("{")) return jsonRollbackArgs(JSON.parse(input));
-  const delimiter = input.match(/\s+--(?:\s+|$)/);
+  const delimiter = input.match(/(?:^|\s+)--(?:\s+|$)/);
   if (!delimiter || delimiter.index === undefined) return humanTarget(input);
   const target = input.slice(0, delimiter.index).trim();
   const continuePrompt = input.slice(delimiter.index + delimiter[0].length).trim();
@@ -1122,7 +1122,7 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
     if (notifyResult && report.errors.length) notify(ctx, `Rollback pruning warning: ${report.errors.join("; ")}`);
     return report;
   };
-  const flushPending = async (ctx: CheckpointContext): Promise<void> => {
+  const flushPendingFiles = (ctx: CheckpointContext): void => {
     for (const item of pendingFiles.values()) {
       try {
         const after = captureFileState(item.path, options.blobRoot);
@@ -1132,6 +1132,10 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
       }
     }
     pendingFiles.clear();
+  };
+
+  const flushPending = async (ctx: CheckpointContext): Promise<void> => {
+    flushPendingFiles(ctx);
     for (const item of pendingRoots.values()) {
       try {
         const after = await capture(pi, item.root, item.storeBase);
@@ -1189,7 +1193,10 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
             let blobTargets = 0;
             for (const hint of bashFileMutationHints(command, ctx.cwd)) {
               const target = canonicalMutationPath(hint, ctx.cwd);
-              if (existsSync(target) && !lstatSync(target).isFile()) continue;
+              if (existsSync(target)) {
+                const st = lstatSync(target);
+                if (!st.isFile() && !st.isSymbolicLink()) continue;
+              }
               if (!pendingFiles.has(target)) pendingFiles.set(target, { path: target, before: captureFileState(target, options.blobRoot) });
               blobTargets += 1;
             }
@@ -1228,7 +1235,10 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
       for (const hint of bashFileMutationHints(command, ctx.cwd)) {
         const target = canonicalMutationPath(hint, ctx.cwd);
         if ([...coveredRoots].some((root) => existsSync(root) && isWithin(root, target))) continue;
-        if (existsSync(target) && !lstatSync(target).isFile()) continue;
+        if (existsSync(target)) {
+          const st = lstatSync(target);
+          if (!st.isFile() && !st.isSymbolicLink()) continue;
+        }
         if (!pendingFiles.has(target)) pendingFiles.set(target, { path: target, before: captureFileState(target, options.blobRoot) });
       }
     } catch (error) {
@@ -1819,6 +1829,10 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
         const overlayOps: BashOperations = {
           exec: async (command, execCwd, execOpts) => {
             if (!canUseOverlayForCwd(execCwd)) return localOps.exec(command, execCwd, execOpts);
+            // Flush any pending file-tool mutations (e.g. an earlier edit/write in
+            // the same turn) before OverlayFS runs, so commitOverlay + pendingFiles.delete
+            // never drops the pre-edit baseline.
+            if (pendingFiles.size > 0) flushPendingFiles(ctx);
             let ovl;
             try {
               ovl = await execInOverlay(command, execCwd, {
@@ -1843,8 +1857,10 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
                 // transaction, so never commit its partial upperdir writes.
                 return { exitCode: ovl.exitCode };
               }
-              const canonicalCwd = existsSync(execCwd) ? realpathSync(execCwd) : resolve(execCwd);
+              const resolvedCwd = resolve(execCwd);
+              const canonicalCwd = existsSync(execCwd) ? realpathSync(execCwd) : resolvedCwd;
               // OverlayFS handles exact diffing for this cwd; drop redundant root pre-snapshot.
+              pendingRoots.delete(resolvedCwd);
               pendingRoots.delete(canonicalCwd);
               const { changes, touchedPaths } = commitOverlay(canonicalCwd, ovl.upperDir, ovl.deletedRelPaths, options.blobRoot);
               for (const p of touchedPaths) pendingFiles.delete(p);

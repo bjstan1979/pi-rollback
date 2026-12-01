@@ -322,6 +322,7 @@ function pruneLockActive(layoutRoot: string, dependencies: PruneDependencies): b
   try {
     record = parseLock(readJson(join(lockPath, "owner.json")));
   } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return true;
     throw new Error(`Rollback prune lock is unreadable; refusing snapshot access: ${String(error)}`);
   }
   if (rt.liveness(record.pid, record.startIdentity) !== "dead") return true;

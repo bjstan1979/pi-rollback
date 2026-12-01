@@ -499,83 +499,94 @@ export async function execInOverlay(
     throw new Error("Host uid/gid unavailable for two-namespace OverlayFS execution");
   }
 
-  const exitCode = await new Promise<number | null>((resolvePromise, rejectPromise) => {
-    const child = spawn(
-      "unshare",
-      [
-        "-rm",
-        "bash",
-        "-c",
-        OVERLAY_BOOTSTRAP,
-        "_",
-        mountOpts,
-        lower,
-        origDir,
-        upperDir,
-        deletedList,
-        mountedMarker,
-        actualShell,
-        command,
-        String(host.uid),
-        String(host.gid),
-        sshBindArg,
-        sshDiagFile,
-      ],
-      {
-        cwd: lower,
-        env: { ...(options.env ?? process.env), PWD: lower },
-        detached: true,
-        stdio: ["ignore", "pipe", "pipe"],
-      },
-    );
+  let exitCode: number | null;
+  try {
+    exitCode = await new Promise<number | null>((resolvePromise, rejectPromise) => {
+      const child = spawn(
+        "unshare",
+        [
+          "-rm",
+          "bash",
+          "-c",
+          OVERLAY_BOOTSTRAP,
+          "_",
+          mountOpts,
+          lower,
+          origDir,
+          upperDir,
+          deletedList,
+          mountedMarker,
+          actualShell,
+          command,
+          String(host.uid),
+          String(host.gid),
+          sshBindArg,
+          sshDiagFile,
+        ],
+        {
+          cwd: lower,
+          env: { ...(options.env ?? process.env), PWD: lower },
+          detached: true,
+          stdio: ["ignore", "pipe", "pipe"],
+        },
+      );
 
-    const killGroup = () => {
-      if (child.pid === undefined) return;
-      try { process.kill(-child.pid, "SIGTERM"); } catch {}
-      setTimeout(() => {
+      let killTimer: NodeJS.Timeout | undefined;
+      const killGroup = () => {
         if (child.pid === undefined) return;
-        try { process.kill(-child.pid, "SIGKILL"); } catch {}
-      }, 200).unref();
-    };
+        try { process.kill(-child.pid, "SIGTERM"); } catch {}
+        if (killTimer) clearTimeout(killTimer);
+        killTimer = setTimeout(() => {
+          if (child.pid === undefined) return;
+          try { process.kill(-child.pid, "SIGKILL"); } catch {}
+        }, 200);
+        killTimer.unref();
+      };
 
-    const onAbort = () => {
-      aborted = true;
-      killGroup();
-    };
-
-    if (options.signal?.aborted) {
-      aborted = true;
-      killGroup();
-    } else {
-      options.signal?.addEventListener("abort", onAbort, { once: true });
-    }
-
-    let timer: NodeJS.Timeout | undefined;
-    if (options.timeout && options.timeout > 0) {
-      timer = setTimeout(() => {
-        timedOut = true;
+      const onAbort = () => {
+        aborted = true;
         killGroup();
-      }, options.timeout * 1000);
-      timer.unref();
-    }
+      };
 
-    child.stdout?.on("data", (chunk: Buffer) => options.onData(chunk));
-    child.stderr?.on("data", (chunk: Buffer) => options.onData(chunk));
+      if (options.signal?.aborted) {
+        aborted = true;
+        killGroup();
+      } else {
+        options.signal?.addEventListener("abort", onAbort, { once: true });
+      }
 
-    child.on("error", (err) => {
-      if (timer) clearTimeout(timer);
-      options.signal?.removeEventListener("abort", onAbort);
-      rejectPromise(err);
+      let timer: NodeJS.Timeout | undefined;
+      if (options.timeout && options.timeout > 0) {
+        timer = setTimeout(() => {
+          timedOut = true;
+          killGroup();
+        }, options.timeout * 1000);
+        timer.unref();
+      }
+
+      child.stdout?.on("data", (chunk: Buffer) => options.onData(chunk));
+      child.stderr?.on("data", (chunk: Buffer) => options.onData(chunk));
+
+      child.on("error", (err) => {
+        if (timer) clearTimeout(timer);
+        if (killTimer) clearTimeout(killTimer);
+        options.signal?.removeEventListener("abort", onAbort);
+        rejectPromise(err);
+      });
+
+      child.on("close", (code, sig) => {
+        if (timer) clearTimeout(timer);
+        if (killTimer) clearTimeout(killTimer);
+        options.signal?.removeEventListener("abort", onAbort);
+        if (code !== null) resolvePromise(code);
+        else if (sig) resolvePromise(128 + (sig === "SIGKILL" ? 9 : sig === "SIGTERM" ? 15 : 1));
+        else resolvePromise(null);
+      });
     });
-
-    child.on("close", (code, sig) => {
-      if (timer) clearTimeout(timer);
-      options.signal?.removeEventListener("abort", onAbort);
-      if (code !== null) resolvePromise(code);
-      else if (sig) resolvePromise(128 + (sig === "SIGKILL" ? 9 : sig === "SIGTERM" ? 15 : 1));
-      else resolvePromise(null);
-    });
-  });
+  } catch (error) {
+    cleanupOverlayDir(baseDir);
+    throw error;
+  }
 
   let deletedRelPaths: string[] = [];
   if (existsSync(deletedList)) {
@@ -765,10 +776,16 @@ export function commitOverlay(
           // Regular file or symlink replaced by a directory.
           deleteLowerPath(lowerPath, blobRoot, changes);
         }
-        if (!existsSync(lowerPath)) {
-          mkdirSync(lowerPath, { recursive: true, mode: ust.mode & 0o777 });
+        const dirMode = ust.mode & 0o777;
+        const created = !existsSync(lowerPath);
+        if (created) {
+          // Create with owner rwx so child entries can be committed, then apply final mode below.
+          mkdirSync(lowerPath, { recursive: true, mode: dirMode | 0o700 });
         }
         walkUpper(upperPath, rel);
+        if (created && (dirMode & 0o700) !== 0o700) {
+          chmodSync(lowerPath, dirMode);
+        }
         continue;
       }
 
