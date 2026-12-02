@@ -322,7 +322,19 @@ function pruneLockActive(layoutRoot: string, dependencies: PruneDependencies): b
   try {
     record = parseLock(readJson(join(lockPath, "owner.json")));
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return true;
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      try {
+        const stat = lstatSync(lockPath);
+        if (Date.now() - stat.mtimeMs <= 5_000) return true;
+        // Stale empty lock left by a crash between mkdirSync and atomicJson(owner.json).
+        const stalePath = join(layoutRoot, `.stale-prune-lock-${rt.token()}`);
+        renameSync(lockPath, stalePath);
+        rmSync(stalePath, { recursive: true, force: true });
+        return false;
+      } catch {
+        return existsSync(lockPath);
+      }
+    }
     throw new Error(`Rollback prune lock is unreadable; refusing snapshot access: ${String(error)}`);
   }
   if (rt.liveness(record.pid, record.startIdentity) !== "dead") return true;

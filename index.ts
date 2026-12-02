@@ -1087,8 +1087,22 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
     }
   };
 
-  const executePrune = (ctx: CheckpointContext, honorInterval: boolean, notifyResult = true): PruneReport | undefined => {
-    protectCurrent(ctx);
+  const protectCurrentWithRetry = async (ctx: CheckpointContext): Promise<void> => {
+    const delays = [150, 300, 600];
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        protectCurrent(ctx);
+        return;
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        if (!msg.includes("overlapped active pruning") || attempt >= delays.length) throw error;
+        await new Promise((resolveDelay) => setTimeout(resolveDelay, delays[attempt]));
+      }
+    }
+  };
+
+  const executePrune = async (ctx: CheckpointContext, honorInterval: boolean, notifyResult = true): Promise<PruneReport | undefined> => {
+    await protectCurrentWithRetry(ctx);
     if (pruneConfig.warning && !pruneWarningShown) {
       pruneWarningShown = true;
       notify(ctx, pruneConfig.warning);
@@ -1285,7 +1299,7 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
       pendingRoots.clear();
     }
     try {
-      executePrune(ctx, true);
+      await executePrune(ctx, true);
     } catch (error) {
       notify(ctx, `Rollback pruning warning: ${String(error)}`);
     }
@@ -1604,7 +1618,7 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
     try {
       protectCurrent(ctx);
       if (pendingFiles.size || pendingRoots.size) await flushPending(ctx);
-      executePrune(ctx, true);
+      await executePrune(ctx, true);
     } catch (error) {
       notify(ctx, `Rollback pruning warning: ${String(error)}`);
     }
@@ -1674,7 +1688,7 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
     description: "Run rollback snapshot retention policy now",
     handler: async (_args, ctx) => {
       try {
-        const report = executePrune(ctx, false, false);
+        const report = await executePrune(ctx, false, false);
         const message = report
           ? `Rollback pruning reclaimed ${report.bytesRemoved} byte(s); ${report.remainingBytes} byte(s) remain${report.errors.length ? `; warnings: ${report.errors.join("; ")}` : ""}`
           : pruneConfig.warning ? undefined : "Rollback pruning is disabled by PI_ROLLBACK_PRUNE=0";
