@@ -349,7 +349,7 @@ test("OverlayFS host-mntns backend preserves native uid 0 ownership, sudo, group
       'echo "GID=$(id -g)"',
       'echo "UID_MAP=$(tr -s " " < /proc/self/uid_map | sed "s/^ //")"',
       'echo "SUDO_UID=$(sudo -n id -u)"',
-      'echo "STAT_SUDO=$(stat -c "%u %g %a" /usr/bin/sudo)"',
+      'echo "STAT_SUDO=$(stat -L -c "%u %g %a" /usr/bin/sudo)"',
       'echo "PATH_HEAD=${PATH%%:*}"',
       'echo "SUDO_LEAK=${SUDO_USER:-NONE}"',
       'printf "MULTI=%s\\n" "$TEST_MULTI"',
