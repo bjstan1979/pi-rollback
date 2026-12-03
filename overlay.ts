@@ -1,11 +1,19 @@
 /**
  * Transactional OverlayFS execution layer for `bash` on Linux.
  *
- * Runs each shell command inside an unprivileged mount namespace (`unshare -rm`)
- * with an OverlayFS mounted directly over `cwd`. The command sees the real `cwd`
- * path (both relative and absolute paths under `cwd` work identically), while all
- * writes, creations, renames, and deletions land in a temporary `upperdir`.
+ * Supports two Linux backends (auto-negotiated via `probeOverlaySupport`):
+ *   1. `host-mntns` (preferred when passwordless `sudo -n` + `unshare -m` + `setpriv`
+ *      are available, or when already running as root): creates ONLY a private mount
+ *      namespace (`CLONE_NEWNS`, NO user namespace), mounts OverlayFS directly over
+ *      `cwd`, and drops privileges back to the real host uid/gid + supplementary groups
+ *      via `setpriv --init-groups` with exact environment restoration. Host uid 0 files,
+ *      `sudo`, `/etc/ssh/ssh_config.d`, and supplementary groups (e.g. `docker`) all
+ *      behave 100% natively without `uid 65534 (nobody)` mapping artifacts.
+ *   2. `userns` (unprivileged fallback): runs inside a two-layer user namespace
+ *      (`unshare -rm` + inner `unshare --user --map-user=<uid> --map-group=<gid>`)
+ *      with zero host root requirement.
  *
+ * In both modes:
  * - On normal completion: only the paths actually touched in `upperdir` are
  *   committed back to `cwd`, with each modified/deleted original file stored as a
  *   content-addressed blob in `BLOB_ROOT` (`FileMutation`). Disk usage is strictly
@@ -55,15 +63,20 @@ export interface OverlayFileChange {
   after: FileState;
 }
 
+export type OverlayBackend = "host-mntns" | "userns";
+export type OverlayBackendPreference = "auto" | OverlayBackend;
+
 export interface OverlayExecOptions {
   onData: (data: Buffer) => void;
   signal?: AbortSignal;
   timeout?: number;
   env?: NodeJS.ProcessEnv;
   shellPath?: string;
+  backend?: OverlayBackendPreference;
 }
 
 export type SshConfigBindStatus =
+  | "not-needed"
   | "skipped-empty"
   | "bound"
   | "rejected"
@@ -79,6 +92,7 @@ export interface SshConfigPrepResult {
 
 export interface OverlayExecResult {
   exitCode: number | null;
+  backend: OverlayBackend;
   mounted: boolean;
   aborted: boolean;
   timedOut: boolean;
@@ -94,6 +108,9 @@ export type OverlayProbeReason =
   | "ok"
   | "non-linux"
   | "no-host-uid-gid"
+  | "host-sudo-denied"
+  | "host-mount-failed"
+  | "host-setpriv-failed"
   | "outer-unshare-denied"
   | "outer-mount-failed"
   | "inner-unshare-unsupported-flag"
@@ -103,11 +120,12 @@ export type OverlayProbeReason =
 
 export interface OverlayProbeResult {
   supported: boolean;
+  backend?: OverlayBackend;
   reason: OverlayProbeReason;
   detail?: string;
 }
 
-let cachedProbeResult: OverlayProbeResult | undefined;
+const cachedProbeResults = new Map<OverlayBackendPreference, OverlayProbeResult>();
 
 function getHostUidGid(): { uid: number; gid: number } | undefined {
   const uid = process.getuid?.();
@@ -129,38 +147,149 @@ function makeRemovable(dir: string): void {
   } catch {}
 }
 
-export function cleanupOverlayDir(baseDir: string): void {
+function isSafeOverlayTempDir(baseDir: string): boolean {
+  try {
+    const resolved = resolve(baseDir);
+    const parent = dirname(resolved);
+    const canonicalTmp = existsSync(tmpdir()) ? realpathSync(tmpdir()) : resolve(tmpdir());
+    const canonicalParent = existsSync(parent) ? realpathSync(parent) : parent;
+    return canonicalParent === canonicalTmp && basename(resolved).startsWith("pi-rb-ovl-");
+  } catch {
+    return false;
+  }
+}
+
+export function cleanupOverlayDir(baseDir: string, allowSudoFallback = false): void {
   try {
     makeRemovable(join(baseDir, "work"));
     makeRemovable(join(baseDir, "upper"));
+    makeRemovable(join(baseDir, "w"));
+    makeRemovable(join(baseDir, "u"));
   } catch {}
   try {
     rmSync(baseDir, { recursive: true, force: true });
   } catch {}
+  if (allowSudoFallback && existsSync(baseDir) && isSafeOverlayTempDir(baseDir)) {
+    try {
+      spawnSync("sudo", ["-n", "rm", "-rf", "--", baseDir], { timeout: 5_000, stdio: "ignore" });
+    } catch {}
+  }
 }
 
 function isUsernsPermissionError(stderr: string): boolean {
   return /uid_map|gid_map|operation not permitted|permission denied|不允许的操作|权限不够/i.test(stderr);
 }
 
+function isSudoAuthError(stderr: string): boolean {
+  return /password is required|a password is required|not in the sudoers|需要密码|不在 sudoers|no tty present|askpass/i.test(stderr);
+}
+
 /**
- * Probe once per process whether two-layer unprivileged OverlayFS works on this host:
+ * Probe host mount-only namespace backend (`sudo -n unshare -m` + `setpriv`):
+ * creates only `CLONE_NEWNS` in the host `init_user_ns` (no user namespace), mounts
+ * OverlayFS over `lower`, and drops back to the real host uid/gid + supplementary groups.
+ */
+function probeHostMntns(host: { uid: number; gid: number }): OverlayProbeResult {
+  const base = mkdtempSync(join(tmpdir(), "pi-rb-ovl-probe-"));
+  const needsSudo = host.uid !== 0;
+  try {
+    const lower = join(base, "l");
+    const upper = join(base, "u");
+    const work = join(base, "w");
+    const mountedFlag = join(base, "mounted");
+    mkdirSync(lower, { recursive: true });
+    mkdirSync(upper, { recursive: true });
+    mkdirSync(work, { recursive: true });
+    writeFileSync(join(lower, "a"), "ok\n");
+    const opts = `lowerdir=${lower},upperdir=${upper},workdir=${work}`;
+    const probeScript = [
+      'mount -t overlay overlay -o "$1" "$2" || exit 121',
+      'cd -P "$2" || exit 121',
+      ': > "$3"',
+      'if [ "$4" = "0" ] && [ "$5" = "0" ]; then',
+      '  sh -c \'[ "$(id -u)" = "$1" ] && [ "$(id -g)" = "$2" ] && echo new > a\' _ "$4" "$5"',
+      'else',
+      '  setpriv --reuid="$4" --regid="$5" --init-groups -- sh -c \'[ "$(id -u)" = "$1" ] && [ "$(id -g)" = "$2" ] && echo new > a\' _ "$4" "$5"',
+      'fi',
+      'ec=$?',
+      'cd / 2>/dev/null || true',
+      'umount "$2" 2>/dev/null || umount -l "$2" 2>/dev/null || true',
+      'rm -rf "$6" 2>/dev/null || true',
+      'if [ "$4" != "0" ] || [ "$5" != "0" ]; then chown -hR "$4:$5" "$7" 2>/dev/null || true; fi',
+      'exit "$ec"',
+    ].join("\n");
+    const unshareArgs = [
+      "-m",
+      "--propagation",
+      "slave",
+      "--",
+      "bash",
+      "-c",
+      probeScript,
+      "_",
+      opts,
+      lower,
+      mountedFlag,
+      String(host.uid),
+      String(host.gid),
+      work,
+      upper,
+    ];
+    const cmd = needsSudo ? "sudo" : "unshare";
+    const args = needsSudo ? ["-n", "unshare", ...unshareArgs] : unshareArgs;
+    const res = spawnSync(cmd, args, { timeout: 5_000, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+    const stderr = (res.stderr ?? "").trim();
+    if (res.error) {
+      return { supported: false, reason: "probe-error", detail: res.error.message };
+    }
+    const mounted = existsSync(mountedFlag);
+    if (!mounted) {
+      if (needsSudo && isSudoAuthError(stderr)) {
+        return { supported: false, reason: "host-sudo-denied", detail: stderr || undefined };
+      }
+      if (res.status === 121) {
+        return { supported: false, reason: "host-mount-failed", detail: stderr || undefined };
+      }
+      return {
+        supported: false,
+        reason: needsSudo ? "host-sudo-denied" : "host-mount-failed",
+        detail: stderr || undefined,
+      };
+    }
+    if (res.status !== 0) {
+      if (/setpriv|unrecognized option|invalid option|not found|未找到/i.test(stderr)) {
+        return { supported: false, reason: "host-setpriv-failed", detail: stderr || undefined };
+      }
+      return { supported: false, reason: "inner-write-failed", detail: stderr || undefined };
+    }
+    const upperFile = join(upper, "a");
+    const ok = existsSync(upperFile)
+      && readFileSync(upperFile, "utf8").trim() === "new"
+      && readFileSync(join(lower, "a"), "utf8").trim() === "ok"
+      && lstatSync(upperFile).uid === host.uid
+      && lstatSync(upperFile).gid === host.gid;
+    return ok
+      ? { supported: true, backend: "host-mntns", reason: "ok" }
+      : { supported: false, reason: "inner-write-failed", detail: "upper file missing, content mismatch, or host uid/gid mismatch" };
+  } catch (error) {
+    return {
+      supported: false,
+      reason: "probe-error",
+      detail: error instanceof Error ? error.message : String(error),
+    };
+  } finally {
+    cleanupOverlayDir(base, needsSudo);
+  }
+}
+
+/**
+ * Probe two-layer unprivileged OverlayFS backend (`unshare -rm` + inner `unshare --user`):
  *   1. Outer `unshare -rm` mounts OverlayFS (userns#1 uid 0 owns mntns#1).
  *   2. Inner `unshare --user --map-user=<uid> --map-group=<gid>` inherits mntns#1
  *      and writes as the real host uid/gid with zero root privileges.
  * Distinguishes AppArmor/userns denial from kernel mount failure or old util-linux (< 2.38).
  */
-export function probeOverlaySupport(forceReprobe = false): OverlayProbeResult {
-  if (!forceReprobe && cachedProbeResult !== undefined) return cachedProbeResult;
-  if (process.platform !== "linux") {
-    cachedProbeResult = { supported: false, reason: "non-linux" };
-    return cachedProbeResult;
-  }
-  const host = getHostUidGid();
-  if (!host) {
-    cachedProbeResult = { supported: false, reason: "no-host-uid-gid" };
-    return cachedProbeResult;
-  }
+function probeUserns(host: { uid: number; gid: number }): OverlayProbeResult {
   const base = mkdtempSync(join(tmpdir(), "pi-rb-ovl-probe-"));
   try {
     const lower = join(base, "l");
@@ -185,31 +314,27 @@ export function probeOverlaySupport(forceReprobe = false): OverlayProbeResult {
     );
     const stderr = (res.stderr ?? "").trim();
     if (res.error) {
-      cachedProbeResult = { supported: false, reason: "probe-error", detail: res.error.message };
-      return cachedProbeResult;
+      return { supported: false, reason: "probe-error", detail: res.error.message };
     }
     const outerMounted = existsSync(mountedFlag);
     if (!outerMounted) {
       if (res.status === 121) {
-        cachedProbeResult = { supported: false, reason: "outer-mount-failed", detail: stderr || undefined };
-      } else {
-        cachedProbeResult = {
-          supported: false,
-          reason: isUsernsPermissionError(stderr) ? "outer-unshare-denied" : "outer-mount-failed",
-          detail: stderr || undefined,
-        };
+        return { supported: false, reason: "outer-mount-failed", detail: stderr || undefined };
       }
-      return cachedProbeResult;
+      return {
+        supported: false,
+        reason: isUsernsPermissionError(stderr) ? "outer-unshare-denied" : "outer-mount-failed",
+        detail: stderr || undefined,
+      };
     }
     if (res.status !== 0) {
       if (/unrecognized option|invalid option|--map-user|--map-group/i.test(stderr)) {
-        cachedProbeResult = { supported: false, reason: "inner-unshare-unsupported-flag", detail: stderr };
-      } else if (isUsernsPermissionError(stderr)) {
-        cachedProbeResult = { supported: false, reason: "inner-unshare-denied", detail: stderr };
-      } else {
-        cachedProbeResult = { supported: false, reason: "inner-write-failed", detail: stderr || undefined };
+        return { supported: false, reason: "inner-unshare-unsupported-flag", detail: stderr };
       }
-      return cachedProbeResult;
+      if (isUsernsPermissionError(stderr)) {
+        return { supported: false, reason: "inner-unshare-denied", detail: stderr };
+      }
+      return { supported: false, reason: "inner-write-failed", detail: stderr || undefined };
     }
     const upperFile = join(upper, "a");
     const ok = existsSync(upperFile)
@@ -217,25 +342,88 @@ export function probeOverlaySupport(forceReprobe = false): OverlayProbeResult {
       && readFileSync(join(lower, "a"), "utf8").trim() === "ok"
       && lstatSync(upperFile).uid === host.uid
       && lstatSync(upperFile).gid === host.gid;
-    cachedProbeResult = ok
-      ? { supported: true, reason: "ok" }
+    return ok
+      ? { supported: true, backend: "userns", reason: "ok" }
       : { supported: false, reason: "inner-write-failed", detail: "upper file missing, content mismatch, or host uid/gid mismatch" };
-    return cachedProbeResult;
   } catch (error) {
-    cachedProbeResult = {
+    return {
       supported: false,
       reason: "probe-error",
       detail: error instanceof Error ? error.message : String(error),
     };
-    return cachedProbeResult;
   } finally {
     cleanupOverlayDir(base);
   }
 }
 
-/** Probe once per process whether two-layer unprivileged OverlayFS works on this kernel. */
-export function isOverlaySupported(forceReprobe = false): boolean {
-  return probeOverlaySupport(forceReprobe).supported;
+/**
+ * Probe once per process/preference whether OverlayFS execution works on this host.
+ * In `"auto"` mode, prefers `host-mntns` (mount-only namespace, no userns) and
+ * cleanly falls back to two-layer unprivileged `userns` when passwordless sudo is unavailable.
+ */
+export function probeOverlaySupport(
+  forceReprobe = false,
+  preference: OverlayBackendPreference = "auto",
+): OverlayProbeResult {
+  if (!forceReprobe) {
+    const cached = cachedProbeResults.get(preference);
+    if (cached !== undefined) return cached;
+  }
+  let result: OverlayProbeResult;
+  if (process.platform !== "linux") {
+    result = { supported: false, reason: "non-linux" };
+  } else {
+    const host = getHostUidGid();
+    if (!host) {
+      result = { supported: false, reason: "no-host-uid-gid" };
+    } else if (preference === "host-mntns") {
+      result = probeHostMntns(host);
+    } else if (preference === "userns") {
+      result = probeUserns(host);
+    } else {
+      const hostRes = probeHostMntns(host);
+      result = hostRes.supported ? hostRes : probeUserns(host);
+    }
+  }
+  cachedProbeResults.set(preference, result);
+  return result;
+}
+
+/** Probe once per process whether OverlayFS works on this kernel for the given backend preference. */
+export function isOverlaySupported(
+  forceReprobe = false,
+  preference: OverlayBackendPreference = "auto",
+): boolean {
+  return probeOverlaySupport(forceReprobe, preference).supported;
+}
+
+/**
+ * Resolve PI_ROLLBACK_OVERLAY_BACKEND from env (precedence) or settings.json.
+ * Accepts `"auto"` (default), `"host-mntns"`, or `"userns"`.
+ */
+export function parseOverlayBackend(
+  settingsPath: string,
+  env: NodeJS.ProcessEnv = process.env,
+): OverlayBackendPreference {
+  const parsePref = (value: unknown): OverlayBackendPreference | undefined => {
+    if (typeof value !== "string") return undefined;
+    const norm = value.trim().toLowerCase();
+    if (norm === "auto" || norm === "host-mntns" || norm === "userns") return norm;
+    return undefined;
+  };
+  if (env.PI_ROLLBACK_OVERLAY_BACKEND !== undefined) {
+    return parsePref(env.PI_ROLLBACK_OVERLAY_BACKEND) ?? "auto";
+  }
+  if (existsSync(settingsPath)) {
+    try {
+      const parsed: unknown = JSON.parse(readFileSync(settingsPath, "utf8").replace(/^\uFEFF/, ""));
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        const val = parsePref((parsed as Record<string, unknown>).PI_ROLLBACK_OVERLAY_BACKEND);
+        if (val !== undefined) return val;
+      }
+    } catch {}
+  }
+  return "auto";
 }
 
 /**
@@ -465,6 +653,88 @@ done
 exit "$ec"
 `;
 
+// Bootstrap script executed inside `sudo -n unshare -m --propagation slave` (host init_user_ns,
+// mount-only namespace). No user namespace is created, so root-owned files (uid 0), setuid binaries
+// such as `sudo`, `/etc/ssh/ssh_config.d`, and supplementary groups work 100% natively.
+// Args: $1=mountOpts $2=lower $3=origBind $4=upper $5=deletedList $6=mountedMarker $7=shellPath
+//       $8=command $9=hostUid ${10}=hostGid ${11}=envFile ${12}=workDir ${13}=pgidFile
+const HOST_MNTNS_BOOTSTRAP = `
+if read -r _stat < /proc/$$/stat 2>/dev/null; then
+  read -r _ _ _pgrp _ <<< "\${_stat#*) }"
+  printf '%s\n' "$_pgrp" > "\${13}" 2>/dev/null || true
+fi
+mount --bind "$2" "$3" || exit 125
+mount -t overlay overlay -o "$1" "$2" || exit 125
+cd -P "$2" || exit 125
+env_args=()
+if [ -f "\${11}" ]; then
+  while IFS= read -r -d '' _kv; do
+    env_args+=("$_kv")
+  done < "\${11}"
+  rm -f "\${11}" 2>/dev/null || true
+fi
+env_bin=$(command -v env || printf '/usr/bin/env')
+if [ "$9" = "0" ] && [ "\${10}" = "0" ]; then
+  "$env_bin" -i "\${env_args[@]}" /bin/sh -c ': > "$1" || exit 125; exec "$2" -c "$3"' _ "$6" "$7" "$8"
+else
+  setpriv --reuid="$9" --regid="\${10}" --init-groups -- "$env_bin" -i "\${env_args[@]}" /bin/sh -c ': > "$1" || exit 125; exec "$2" -c "$3"' _ "$6" "$7" "$8"
+fi
+ec=$?
+find "$4" -type d -print0 2>/dev/null | while IFS= read -r -d '' udir; do
+  rel="\${udir#"$4"}"
+  rel="\${rel#/}"
+  if [ -n "$rel" ]; then
+    orig_dir="$3/$rel"
+    merged_dir="$2/$rel"
+  else
+    orig_dir="$3"
+    merged_dir="$2"
+  fi
+  [ -d "$orig_dir" ] || continue
+  for entry in "$orig_dir"/* "$orig_dir"/.[!.]* "$orig_dir"/..?*; do
+    [ -e "$entry" ] || [ -L "$entry" ] || continue
+    name="\${entry##*/}"
+    if [ ! -e "$merged_dir/$name" ] && [ ! -L "$merged_dir/$name" ]; then
+      if [ -n "$rel" ]; then
+        printf '%s/%s\\0' "$rel" "$name" >> "$5"
+      else
+        printf '%s\\0' "$name" >> "$5"
+      fi
+    fi
+  done
+done
+cd / 2>/dev/null || true
+umount "$2" 2>/dev/null || umount -l "$2" 2>/dev/null || true
+umount "$3" 2>/dev/null || umount -l "$3" 2>/dev/null || true
+rm -rf "\${12}" "\${13}" 2>/dev/null || true
+if [ "$9" != "0" ] || [ "\${10}" != "0" ]; then
+  chown -h "$9:\${10}" "$5" 2>/dev/null || true
+  chown -hR "$9:\${10}" "$4" 2>/dev/null || true
+fi
+exit "$ec"
+`;
+
+function writeEnvNulFile(envFile: string, env: NodeJS.ProcessEnv): void {
+  const entries: string[] = [];
+  for (const [k, v] of Object.entries(env)) {
+    if (v === undefined || !k || k.includes("=") || k.includes("\0") || v.includes("\0")) continue;
+    entries.push(`${k}=${v}`);
+  }
+  writeFileSync(envFile, entries.length > 0 ? `${entries.join("\0")}\0` : "", { mode: 0o600 });
+}
+
+function readRecordedPgid(pgidFile: string): number | undefined {
+  if (!existsSync(pgidFile)) return undefined;
+  try {
+    const raw = readFileSync(pgidFile, "utf8").trim();
+    if (!/^\d+$/.test(raw)) return undefined;
+    const n = Number(raw);
+    return Number.isSafeInteger(n) && n > 1 ? n : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /** Execute `command` inside an isolated OverlayFS mounted over `cwd`. */
 export async function execInOverlay(
   command: string,
@@ -472,73 +742,137 @@ export async function execInOverlay(
   options: OverlayExecOptions,
 ): Promise<OverlayExecResult> {
   const lower = realpathSync(cwd);
+  const host = getHostUidGid();
+  if (!host) {
+    throw new Error("Host uid/gid unavailable for OverlayFS execution");
+  }
+
+  const preference: OverlayBackendPreference = options.backend ?? "auto";
+  const resolvedBackend: OverlayBackend = preference === "auto"
+    ? (probeOverlaySupport(false, "auto").backend ?? "userns")
+    : preference;
+  const useHostMntns = resolvedBackend === "host-mntns";
+  const needsSudo = useHostMntns && host.uid !== 0;
+
   const baseDir = mkdtempSync(join(tmpdir(), "pi-rb-ovl-"));
   const upperDir = join(baseDir, "upper");
   const workDir = join(baseDir, "work");
   const origDir = join(baseDir, "orig");
   const deletedList = join(baseDir, "deleted.nul");
   const mountedMarker = join(baseDir, "mounted");
+  const envFile = join(baseDir, "env.nul");
+  const pgidFile = join(baseDir, "pgid");
   const sshConfigDir = join(baseDir, "ssh_config.d");
   const sshDiagFile = join(baseDir, "ssh-bind.diag");
-  const sshPrep = prepareSshConfigDropins("/etc/ssh/ssh_config.d", sshConfigDir);
-  const sshBindArg = sshPrep.status === "staged" ? sshConfigDir : "";
+  const sshPrep: SshConfigPrepResult | undefined = useHostMntns
+    ? undefined
+    : prepareSshConfigDropins("/etc/ssh/ssh_config.d", sshConfigDir);
+  const sshBindArg = sshPrep?.status === "staged" ? sshConfigDir : "";
   mkdirSync(upperDir, { recursive: true });
   mkdirSync(workDir, { recursive: true });
   mkdirSync(origDir, { recursive: true });
 
-  const mountOpts = `lowerdir=${lower},upperdir=${upperDir},workdir=${workDir},userxattr`;
+  const targetEnv: NodeJS.ProcessEnv = { ...(options.env ?? process.env), PWD: lower };
+  if (useHostMntns) {
+    writeEnvNulFile(envFile, targetEnv);
+  }
+
+  const mountOpts = useHostMntns
+    ? `lowerdir=${lower},upperdir=${upperDir},workdir=${workDir}`
+    : `lowerdir=${lower},upperdir=${upperDir},workdir=${workDir},userxattr`;
   const shellPath = options.shellPath || process.env.SHELL || "/bin/bash";
   const actualShell = existsSync(shellPath) ? shellPath : "/bin/sh";
 
   let aborted = false;
   let timedOut = false;
 
-  const host = getHostUidGid();
-  if (!host) {
-    cleanupOverlayDir(baseDir);
-    throw new Error("Host uid/gid unavailable for two-namespace OverlayFS execution");
-  }
+  const spawnCmd = useHostMntns
+    ? (needsSudo ? "sudo" : "unshare")
+    : "unshare";
+  const spawnArgs = useHostMntns
+    ? [
+      ...(needsSudo ? ["-n", "unshare"] : []),
+      "-m",
+      "--propagation",
+      "slave",
+      "--",
+      "bash",
+      "-c",
+      HOST_MNTNS_BOOTSTRAP,
+      "_",
+      mountOpts,
+      lower,
+      origDir,
+      upperDir,
+      deletedList,
+      mountedMarker,
+      actualShell,
+      command,
+      String(host.uid),
+      String(host.gid),
+      envFile,
+      workDir,
+      pgidFile,
+    ]
+    : [
+      "-rm",
+      "bash",
+      "-c",
+      OVERLAY_BOOTSTRAP,
+      "_",
+      mountOpts,
+      lower,
+      origDir,
+      upperDir,
+      deletedList,
+      mountedMarker,
+      actualShell,
+      command,
+      String(host.uid),
+      String(host.gid),
+      sshBindArg,
+      sshDiagFile,
+    ];
 
   let exitCode: number | null;
   try {
     exitCode = await new Promise<number | null>((resolvePromise, rejectPromise) => {
-      const child = spawn(
-        "unshare",
-        [
-          "-rm",
-          "bash",
-          "-c",
-          OVERLAY_BOOTSTRAP,
-          "_",
-          mountOpts,
-          lower,
-          origDir,
-          upperDir,
-          deletedList,
-          mountedMarker,
-          actualShell,
-          command,
-          String(host.uid),
-          String(host.gid),
-          sshBindArg,
-          sshDiagFile,
-        ],
-        {
-          cwd: lower,
-          env: { ...(options.env ?? process.env), PWD: lower },
-          detached: true,
-          stdio: ["ignore", "pipe", "pipe"],
-        },
-      );
+      const child = spawn(spawnCmd, spawnArgs, {
+        cwd: lower,
+        env: targetEnv,
+        detached: true,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+
+      const sendGroupSignal = (sig: "SIGTERM" | "SIGKILL") => {
+        if (child.pid === undefined) return;
+        const pgids = new Set<number>([child.pid]);
+        if (useHostMntns) {
+          const innerPgid = readRecordedPgid(pgidFile);
+          if (innerPgid !== undefined) pgids.add(innerPgid);
+        }
+        if (needsSudo) {
+          const sigArg = sig === "SIGTERM" ? "-TERM" : "-KILL";
+          const targets = [...pgids].map((p) => `-${p}`);
+          try {
+            const killer = spawn("sudo", ["-n", "kill", sigArg, "--", ...targets], { stdio: "ignore" });
+            killer.on("error", () => {});
+            killer.unref();
+          } catch {}
+        } else {
+          for (const p of pgids) {
+            try { process.kill(-p, sig); } catch {}
+          }
+        }
+      };
 
       let killTimer: NodeJS.Timeout | undefined;
       const killGroup = () => {
         if (child.pid === undefined) return;
-        try { process.kill(-child.pid, "SIGTERM"); } catch {}
+        sendGroupSignal("SIGTERM");
         if (killTimer) clearTimeout(killTimer);
         killTimer = setTimeout(() => {
-          if (child.pid === undefined) return;
-          try { process.kill(-child.pid, "SIGKILL"); } catch {}
+          sendGroupSignal("SIGKILL");
         }, 200);
         killTimer.unref();
       };
@@ -584,7 +918,7 @@ export async function execInOverlay(
       });
     });
   } catch (error) {
-    cleanupOverlayDir(baseDir);
+    cleanupOverlayDir(baseDir, needsSudo);
     throw error;
   }
 
@@ -598,9 +932,11 @@ export async function execInOverlay(
 
   let sshConfigStatus: SshConfigBindStatus;
   let sshConfigDetail: string | undefined;
-  if (sshPrep.status === "skipped-empty") {
+  if (useHostMntns) {
+    sshConfigStatus = "not-needed";
+  } else if (sshPrep?.status === "skipped-empty") {
     sshConfigStatus = "skipped-empty";
-  } else if (sshPrep.status === "rejected") {
+  } else if (sshPrep?.status === "rejected") {
     sshConfigStatus = "rejected";
     sshConfigDetail = sshPrep.reason;
   } else if (existsSync(sshDiagFile)) {
@@ -618,6 +954,7 @@ export async function execInOverlay(
 
   return {
     exitCode,
+    backend: resolvedBackend,
     mounted: existsSync(mountedMarker),
     aborted,
     timedOut,
@@ -626,7 +963,7 @@ export async function execInOverlay(
     deletedRelPaths,
     sshConfigStatus,
     sshConfigDetail,
-    cleanup: () => cleanupOverlayDir(baseDir),
+    cleanup: () => cleanupOverlayDir(baseDir, needsSudo),
   };
 }
 

@@ -8,6 +8,7 @@ import {
   commitOverlay,
   execInOverlay,
   isOverlaySupported,
+  parseOverlayBackend,
   parseOverlayEnabled,
   prepareSshConfigDropins,
   probeOverlaySupport,
@@ -314,8 +315,96 @@ test("OverlayFS replacing a symlink with a regular file captures the symlink and
   }
 });
 
+test("parseOverlayBackend defaults to auto and honors env > settings", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-rb-ovl-backend-"));
+  cleanup.push(dir);
+  const settings = join(dir, "settings.json");
+  assert.equal(parseOverlayBackend(settings, {}), "auto");
+  writeFileSync(settings, JSON.stringify({ PI_ROLLBACK_OVERLAY_BACKEND: "userns" }));
+  assert.equal(parseOverlayBackend(settings, {}), "userns");
+  assert.equal(parseOverlayBackend(settings, { PI_ROLLBACK_OVERLAY_BACKEND: "host-mntns" }), "host-mntns");
+  assert.equal(parseOverlayBackend(settings, { PI_ROLLBACK_OVERLAY_BACKEND: "invalid" }), "auto");
+});
+
+test("OverlayFS host-mntns backend preserves native uid 0 ownership, sudo, groups, env, and rollback", async (t) => {
+  const probe = probeOverlaySupport(true, "host-mntns");
+  if (!probe.supported) {
+    t.skip(`host-mntns OverlayFS not available on this host (${probe.reason})`);
+    return;
+  }
+  const hostUid = process.getuid?.();
+  const hostGid = process.getgid?.();
+  assert.equal(typeof hostUid, "number");
+  assert.equal(typeof hostGid, "number");
+
+  const cwd = mkdtempSync(join(tmpdir(), "pi-rb-ovl-hostmnt-"));
+  const blobRoot = mkdtempSync(join(tmpdir(), "pi-rb-ovl-hostmnt-blobs-"));
+  cleanup.push(cwd, blobRoot);
+  writeFileSync(join(cwd, "a.txt"), "before\n");
+
+  const chunks: string[] = [];
+  const res = await execInOverlay(
+    [
+      'echo "UID=$(id -u)"',
+      'echo "GID=$(id -g)"',
+      'echo "UID_MAP=$(tr -s " " < /proc/self/uid_map | sed "s/^ //")"',
+      'echo "SUDO_UID=$(sudo -n id -u)"',
+      'echo "STAT_SUDO=$(stat -c "%u %g %a" /usr/bin/sudo)"',
+      'echo "PATH_HEAD=${PATH%%:*}"',
+      'echo "SUDO_LEAK=${SUDO_USER:-NONE}"',
+      'printf "MULTI=%s\\n" "$TEST_MULTI"',
+      'echo "after" > a.txt',
+      'sudo -n sh -c \'echo "root-wrote" > sudo-file.txt && chmod 600 sudo-file.txt\'',
+    ].join(" && "),
+    cwd,
+    {
+      backend: "host-mntns",
+      env: {
+        PATH: `/custom/hostmnt/bin:${process.env.PATH ?? "/usr/bin:/bin"}`,
+        HOME: homedir(),
+        USER: process.env.USER ?? "",
+        TEST_MULTI: "line1-ok",
+        BASH_ENV: "",
+      },
+      onData: (b) => chunks.push(b.toString("utf8")),
+    },
+  );
+  try {
+    assert.equal(res.backend, "host-mntns");
+    assert.equal(res.mounted, true);
+    assert.equal(res.exitCode, 0);
+    assert.equal(res.sshConfigStatus, "not-needed");
+
+    const output = chunks.join("");
+    assert.match(output, new RegExp(`^UID=${hostUid}$`, "m"));
+    assert.match(output, new RegExp(`^GID=${hostGid}$`, "m"));
+    assert.match(output, /^UID_MAP=0 0 4294967295$/m);
+    assert.match(output, /^SUDO_UID=0$/m);
+    assert.match(output, /^STAT_SUDO=0 0 4755$/m);
+    assert.match(output, /^PATH_HEAD=\/custom\/hostmnt\/bin$/m);
+    assert.match(output, /^SUDO_LEAK=NONE$/m);
+    assert.match(output, /^MULTI=line1-ok$/m);
+
+    assert.equal(readFileSync(join(cwd, "a.txt"), "utf8"), "before\n");
+    assert.equal(existsSync(join(cwd, "sudo-file.txt")), false);
+
+    const { changes } = commitOverlay(cwd, res.upperDir, res.deletedRelPaths, blobRoot);
+    assert.equal(readFileSync(join(cwd, "a.txt"), "utf8"), "after\n");
+    assert.equal(readFileSync(join(cwd, "sudo-file.txt"), "utf8"), "root-wrote\n");
+
+    for (const change of [...changes].reverse()) {
+      restoreFileState(change.path, change.before, blobRoot);
+    }
+    assert.equal(readFileSync(join(cwd, "a.txt"), "utf8"), "before\n");
+    assert.equal(existsSync(join(cwd, "sudo-file.txt")), false);
+  } finally {
+    res.cleanup();
+    assert.equal(existsSync(res.baseDir), false);
+  }
+});
+
 test("OverlayFS two-namespace ssh -G succeeds with real known_hosts and user-owned ssh_config.d drop-ins", async (t) => {
-  if (!isOverlaySupported()) {
+  if (!isOverlaySupported(false, "userns")) {
     t.skip("unprivileged two-namespace OverlayFS not supported on this host");
     return;
   }
@@ -330,7 +419,7 @@ test("OverlayFS two-namespace ssh -G succeeds with real known_hosts and user-own
   const res = await execInOverlay(
     '/usr/bin/ssh -G localhost && for f in /etc/ssh/ssh_config.d/*.conf; do [ -e "$f" ] && stat -L -c "DROPIN_UID=%u" "$f"; done; true',
     cwd,
-    { onData: (b) => chunks.push(b.toString("utf8")), env: { ...process.env, BASH_ENV: "" } },
+    { backend: "userns", onData: (b) => chunks.push(b.toString("utf8")), env: { ...process.env, BASH_ENV: "" } },
   );
   try {
     assert.equal(res.mounted, true);

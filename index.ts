@@ -42,8 +42,10 @@ import {
   canUseOverlayForCwd,
   commitOverlay,
   execInOverlay,
-  isOverlaySupported,
+  parseOverlayBackend,
   parseOverlayEnabled,
+  probeOverlaySupport,
+  type OverlayBackendPreference,
 } from "./overlay.js";
 
 const CHECKPOINT_TYPE = "pi-rollback-checkpoint";
@@ -985,6 +987,7 @@ export interface RollbackExtensionOptions {
   pruneEnv?: NodeJS.ProcessEnv;
   workspaceRoots?: string[];
   overlayBash?: boolean;
+  overlayBackend?: OverlayBackendPreference;
 }
 
 export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExtensionOptions = {}): void {
@@ -999,7 +1002,13 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
   const overlayEnabled = options.overlayBash !== undefined
     ? options.overlayBash
     : parseOverlayEnabled(settingsPath, options.pruneEnv?.PI_ROLLBACK_OVERLAY_BASH !== undefined ? options.pruneEnv : process.env);
-  const overlayActive = !sandboxed && overlayEnabled && isOverlaySupported();
+  const overlayBackendPref = options.overlayBackend !== undefined
+    ? options.overlayBackend
+    : parseOverlayBackend(settingsPath, options.pruneEnv?.PI_ROLLBACK_OVERLAY_BACKEND !== undefined ? options.pruneEnv : process.env);
+  const overlayProbe = !sandboxed && overlayEnabled
+    ? probeOverlaySupport(false, overlayBackendPref)
+    : undefined;
+  const overlayActive = Boolean(overlayProbe?.supported);
   const pruneSettings = readPruneSettings(settingsPath);
   const pruneConfig: PruneConfig = pruneSettings.warning
     ? { ...parsePruneConfig({ PI_ROLLBACK_PRUNE: "0" }), warning: pruneSettings.warning }
@@ -1021,6 +1030,7 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
   const emittedResultKeys = new Set<string>();
   let emittedPointsSignature: string | undefined;
   let emittedNudgePath: string | undefined;
+  let emittedUsernsNote = false;
   const labeledEntries = new Set<string>();
   const pendingFiles = new Map<string, PendingFile>();
   const pendingRoots = new Map<string, PendingRoot>();
@@ -1269,6 +1279,7 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
     guardedTurn = undefined;
     emittedPointsSignature = undefined;
     emittedNudgePath = undefined;
+    emittedUsernsNote = false;
     labeledEntries.clear();
     referencedMemo = undefined;
     // A resumed session already holds checkpoints. Continue its run numbering
@@ -1398,6 +1409,12 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
       }.`);
     }
     if (!streak) emittedNudgePath = undefined;
+    if (overlayActive && overlayProbe?.backend === "userns" && !emittedUsernsNote) {
+      emittedUsernsNote = true;
+      lines.push(
+        "OverlayFS bash is running in unprivileged userns fallback mode: host uid 0 files appear as uid 65534 (nobody) and setuid binaries like sudo cannot elevate privileges inside bash; this is a namespace mapping artifact, not host corruption.",
+      );
+    }
     return lines.length ? lines.join("\n") : undefined;
   };
 
@@ -1854,6 +1871,7 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
                 signal: execOpts.signal,
                 timeout: execOpts.timeout,
                 env: execOpts.env,
+                backend: overlayProbe?.backend,
               });
             } catch {
               return localOps.exec(command, execCwd, execOpts);
