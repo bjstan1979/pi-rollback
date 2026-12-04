@@ -19,18 +19,54 @@ import {
 import { basename, dirname, isAbsolute, join, relative, resolve, win32 } from "node:path";
 import { homedir } from "node:os";
 
-export const BLOB_ROOT = join(homedir(), ".pi", "agent", "rollback-snapshots", "blobs");
+export function expandHomePrefix(value: string): string {
+  if (value === "~") return homedir();
+  if (value.startsWith("~/") || (process.platform === "win32" && value.startsWith("~\\"))) return join(homedir(), value.slice(2));
+  return value;
+}
+
+export function defaultAgentDir(): string {
+  const override = process.env.PI_CODING_AGENT_DIR?.trim();
+  return override ? expandHomePrefix(override) : join(homedir(), ".pi", "agent");
+}
+
+export function defaultSnapshotRoot(): string {
+  return join(defaultAgentDir(), "rollback-snapshots");
+}
+
+export function defaultBlobRoot(): string {
+  return join(defaultSnapshotRoot(), "blobs");
+}
+
+export const BLOB_ROOT = defaultBlobRoot();
+const BLOB_HASH_RE = /^[0-9a-f]{64}$/;
 
 export type FileState =
   | { kind: "missing" }
   | { kind: "file"; blob: string; mode: number }
   | { kind: "symlink"; target: string };
 
-function blobPath(blob: string, blobRoot = BLOB_ROOT): string {
+function blobPath(blob: string, blobRoot = defaultBlobRoot()): string {
+  if (!BLOB_HASH_RE.test(blob)) {
+    throw new Error(`Invalid rollback blob digest: ${blob}`);
+  }
   return join(blobRoot, blob.slice(0, 2), blob.slice(2));
 }
 
-function writeDurableTemp(temporary: string, content: Buffer, mode: number): void {
+export interface AtomicWriteOptions {
+  mode?: number;
+  stagingDir?: string;
+  tempPrefix?: string;
+  refuseSymlink?: boolean;
+}
+
+export function writeAtomicFile(destPath: string, content: Buffer | string, options: AtomicWriteOptions = {}): void {
+  const mode = options.mode ?? 0o600;
+  const parentDir = dirname(destPath);
+  const stagingDir = options.stagingDir ?? parentDir;
+  mkdirSync(parentDir, { recursive: true, mode: 0o700 });
+  if (stagingDir !== parentDir) mkdirSync(stagingDir, { recursive: true, mode: 0o700 });
+  const temporary = join(stagingDir, `${options.tempPrefix ?? `.${basename(destPath)}.pi-rollback-`}${process.pid}-${randomUUID()}`);
   const fd = openSync(temporary, "wx", mode);
   try {
     writeFileSync(fd, content);
@@ -43,31 +79,40 @@ function writeDurableTemp(temporary: string, content: Buffer, mode: number): voi
   } finally {
     closeSync(fd);
   }
+  try {
+    if (options.refuseSymlink) {
+      let existing: ReturnType<typeof lstatSync> | undefined;
+      try {
+        existing = lstatSync(destPath);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+      }
+      if (existing?.isSymbolicLink()) {
+        throw new Error(`Refusing symbolic-link metadata path: ${destPath}`);
+      }
+    }
+    renameSync(temporary, destPath);
+  } finally {
+    try {
+      rmSync(temporary, { force: true });
+    } catch {}
+  }
 }
 
-function storeBlob(content: Buffer, blobRoot: string): string {
+export function storeBlob(content: Buffer, blobRoot = defaultBlobRoot()): string {
   const blob = createHash("sha256").update(content).digest("hex");
   const path = blobPath(blob, blobRoot);
-  let needsWrite = !existsSync(path);
-  if (!needsWrite) {
-    try {
-      const st = lstatSync(path);
-      if (!st.isFile() || st.size !== content.length) needsWrite = true;
-    } catch {
-      needsWrite = true;
-    }
+  let needsWrite = true;
+  try {
+    const st = lstatSync(path);
+    if (st.isFile() && !st.isSymbolicLink() && st.size === content.length) needsWrite = false;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
   }
   if (needsWrite) {
-    mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
     // Write + fsync + atomic rename: a crash or full disk mid-write must never
     // leave a truncated blob at the final path.
-    const temporary = `${path}.tmp-${process.pid}-${randomUUID()}`;
-    try {
-      writeDurableTemp(temporary, content, 0o600);
-      renameSync(temporary, path);
-    } finally {
-      if (existsSync(temporary)) rmSync(temporary, { force: true });
-    }
+    writeAtomicFile(path, content, { mode: 0o600, tempPrefix: `.blob-${process.pid}-` });
   }
   return blob;
 }
@@ -104,16 +149,31 @@ export function canonicalMutationPath(input: string, cwd: string): string {
   return resolve(existsSync(parent) ? realpathSync(parent) : parent, ...suffix);
 }
 
-export function isWithin(root: string, path: string): boolean {
-  const scoped = relative(realpathSync(root), path);
-  return scoped === "" || (!scoped.startsWith("..") && !isAbsolute(scoped));
+export function isCanonicalWithinPath(parent: string, child: string, allowEqual = true): boolean {
+  const scoped = relative(parent, child);
+  if (scoped === "") return allowEqual;
+  return !scoped.startsWith("..") && !isAbsolute(scoped);
+}
+
+/** Canonicalize existing ancestors of a target path without dereferencing its final component. */
+export function canonicalParentPath(target: string): string {
+  const abs = resolve(target);
+  const dir = dirname(abs);
+  if (dir === abs) return abs;
+  return join(canonicalMutationPath(dir, "/"), basename(abs));
+}
+
+export function isWithin(root: string, path: string, allowEqual = true): boolean {
+  const absRoot = resolve(root);
+  const canonicalRoot = existsSync(absRoot) ? realpathSync(absRoot) : canonicalMutationPath(absRoot, "/");
+  return isCanonicalWithinPath(canonicalRoot, canonicalParentPath(path), allowEqual);
 }
 
 export function isHcomSandbox(env: NodeJS.ProcessEnv = process.env): boolean {
   return env.HCOM_WORKER_SANDBOX === "workspace" || env.HCOM_WORKER_SANDBOX === "podman-workspace";
 }
 
-export function captureFileState(path: string, blobRoot = BLOB_ROOT): FileState {
+export function captureFileState(path: string, blobRoot = defaultBlobRoot()): FileState {
   let stat: ReturnType<typeof lstatSync>;
   try {
     stat = lstatSync(path);
@@ -130,13 +190,22 @@ export function captureFileState(path: string, blobRoot = BLOB_ROOT): FileState 
     && memo.dev === stat.dev && memo.ino === stat.ino && memo.size === stat.size && memo.mode === mode
     && memo.mtimeMs === stat.mtimeMs && memo.ctimeMs === stat.ctimeMs
     && memo.hashedAt - stat.mtimeMs > RACY_WINDOW_MS
-    && existsSync(blobPath(memo.blob, blobRoot))
   ) {
-    return { kind: "file", blob: memo.blob, mode };
+    try {
+      const bst = lstatSync(blobPath(memo.blob, blobRoot));
+      if (bst.isFile() && !bst.isSymbolicLink() && bst.size === stat.size) {
+        statMemo.delete(key);
+        statMemo.set(key, memo);
+        return { kind: "file", blob: memo.blob, mode };
+      }
+    } catch {}
   }
   const hashedAt = Date.now();
   const blob = storeBlob(readFileSync(path), blobRoot);
-  if (statMemo.size >= STAT_MEMO_LIMIT) statMemo.clear();
+  if (statMemo.size >= STAT_MEMO_LIMIT) {
+    const oldest = statMemo.keys().next().value;
+    if (oldest !== undefined) statMemo.delete(oldest);
+  }
   statMemo.set(key, { dev: stat.dev, ino: stat.ino, size: stat.size, mode, mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs, hashedAt, blob });
   return { kind: "file", blob, mode };
 }
@@ -148,11 +217,17 @@ export function sameFileState(a: FileState, b: FileState): boolean {
   return b.kind === "file" && a.blob === b.blob && a.mode === b.mode;
 }
 
+export function verifyBlobIntegrity(state: FileState, blobRoot = defaultBlobRoot()): void {
+  if (state.kind !== "file") return;
+  const content = readFileSync(blobPath(state.blob, blobRoot));
+  if (createHash("sha256").update(content).digest("hex") !== state.blob) throw new Error(`Corrupt rollback blob: ${state.blob}`);
+}
+
 /**
  * Read-only preflight check before rollback/redo mutates disk: verify target
  * path is not a directory and that any required blob exists with valid SHA-256.
  */
-export function verifyRestoreFileState(path: string, state: FileState, blobRoot = BLOB_ROOT): void {
+export function verifyRestoreFileState(path: string, state: FileState, blobRoot = defaultBlobRoot()): void {
   let existing: ReturnType<typeof lstatSync> | undefined;
   try {
     existing = lstatSync(path);
@@ -168,11 +243,10 @@ export function verifyRestoreFileState(path: string, state: FileState, blobRoot 
   if (existing?.isDirectory()) {
     throw new Error(`Refusing to replace directory with a restored file: ${path} (move the directory aside first)`);
   }
-  const content = readFileSync(blobPath(state.blob, blobRoot));
-  if (createHash("sha256").update(content).digest("hex") !== state.blob) throw new Error(`Corrupt rollback blob: ${state.blob}`);
+  verifyBlobIntegrity(state, blobRoot);
 }
 
-export function restoreFileState(path: string, state: FileState, blobRoot = BLOB_ROOT): void {
+export function restoreFileState(path: string, state: FileState, blobRoot = defaultBlobRoot()): void {
   let existing: ReturnType<typeof lstatSync> | undefined;
   try {
     existing = lstatSync(path);
@@ -197,28 +271,14 @@ export function restoreFileState(path: string, state: FileState, blobRoot = BLOB
     }
     return;
   }
-  const content = readFileSync(blobPath(state.blob, blobRoot));
-  if (createHash("sha256").update(content).digest("hex") !== state.blob) throw new Error(`Corrupt rollback blob: ${state.blob}`);
-  // Fail closed like the "missing" branch above: a directory that took the
-  // file's place may hold unrelated, unjournaled work, so refusing is safer
-  // than recursively deleting it to restore one file.
+  // Fail closed like the "missing" branch above before reading/hashing the blob:
+  // a directory that took the file's place may hold unrelated, unjournaled work.
   if (existing?.isDirectory()) {
     throw new Error(`Refusing to replace directory with a restored file: ${path} (move the directory aside first)`);
   }
-  mkdirSync(dirname(path), { recursive: true });
-  const temporary = join(dirname(path), `.${basename(path)}.pi-rollback-${process.pid}-${randomUUID()}`);
-  try {
-    writeDurableTemp(temporary, content, state.mode);
-    renameSync(temporary, path);
-  } finally {
-    if (existsSync(temporary)) rmSync(temporary, { force: true });
-  }
-}
-
-function expandHomePrefix(value: string): string {
-  if (value === "~") return homedir();
-  if (value.startsWith("~/") || (process.platform === "win32" && value.startsWith("~\\"))) return join(homedir(), value.slice(2));
-  return value;
+  const content = readFileSync(blobPath(state.blob, blobRoot));
+  if (createHash("sha256").update(content).digest("hex") !== state.blob) throw new Error(`Corrupt rollback blob: ${state.blob}`);
+  writeAtomicFile(path, content, { mode: state.mode });
 }
 
 /**
@@ -246,6 +306,59 @@ export function mutationPaths(toolName: string, input: unknown, cwd: string, san
   return sandboxed && !isWithin(cwd, path) ? [] : [path];
 }
 
+const DESTRUCTIVE_SEGMENT_REGEX = /(?:^|[\s;&|(=`/])(?:rm|rmdir|shred|unlink)(?:\s|$)|(?:^|[\s;&|(])(?:del|erase|rd)\s+\S|\btruncate\s+(?:-s|--size)\b|\bfind\b[^\n]*\s-delete(?:\s|$)|\bxargs\b[^\n]*\s(?:rm|rmdir)\b|git\s+(?:reset\s+--hard|clean\b|checkout\s+(?:--|\.)|restore\b|switch\s+--force|branch\s+-D\b)|(?:^|[\s;&|(])\bdd\b[^\n]*\bof=|\b(?:mkfs(?:\.\w+)?|wipefs)\b|\b(?:DROP\s+TABLE|DROP\s+DATABASE|TRUNCATE\s+TABLE|DELETE\s+FROM)\b|\bremove-item\b/i;
+
+function isDestructiveTokenSegment(words: WordToken[]): boolean {
+  let idx = 0;
+  while (idx < words.length) {
+    const w = words[idx]!.value;
+    if (ENV_ASSIGN.test(w) || w === "env" || w === "command" || w === "builtin" || w === "noglob") {
+      idx += 1;
+      continue;
+    }
+    if (w === "sudo" || w === "doas") {
+      idx += 1;
+      while (idx < words.length && words[idx]!.value.startsWith("-")) idx += 1;
+      continue;
+    }
+    break;
+  }
+  if (idx >= words.length) return false;
+  const cmd = basename(words[idx]!.value).toLowerCase();
+  const args = words.slice(idx + 1).map((t) => t.value);
+  if (cmd === "rm" || cmd === "rmdir" || cmd === "shred" || cmd === "unlink" || cmd === "remove-item") return true;
+  if (cmd === "truncate" && args.some((a) => a === "-s" || a.startsWith("-s") || a === "--size" || a.startsWith("--size="))) return true;
+  if (cmd === "find" && args.includes("-delete")) return true;
+  if (cmd === "xargs" && args.some((a) => basename(a) === "rm" || basename(a) === "rmdir")) return true;
+  if (cmd === "dd" && args.some((a) => a.startsWith("of="))) return true;
+  if (cmd === "git") {
+    let subIdx = 0;
+    const gitOptsWithArg = new Set(["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env"]);
+    while (subIdx < args.length) {
+      const a = args[subIdx]!;
+      if (gitOptsWithArg.has(a) && subIdx + 1 < args.length) {
+        subIdx += 2;
+        continue;
+      }
+      if (a.startsWith("-")) {
+        subIdx += 1;
+        continue;
+      }
+      break;
+    }
+    if (subIdx < args.length) {
+      const sub = args[subIdx]!;
+      const subArgs = args.slice(subIdx + 1);
+      if (sub === "clean" || sub === "restore") return true;
+      if (sub === "reset" && subArgs.includes("--hard")) return true;
+      if (sub === "switch" && (subArgs.includes("--force") || subArgs.includes("-f"))) return true;
+      if (sub === "branch" && subArgs.includes("-D")) return true;
+      if (sub === "checkout" && subArgs.some((a) => a === "--" || a === ".")) return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Detect shell commands whose side effects are plausibly irreversible (file
  * deletion, hard resets, mass table edits). Deliberately conservative: a false
@@ -254,19 +367,57 @@ export function mutationPaths(toolName: string, input: unknown, cwd: string, san
  * enough to guard.
  */
 export function isDestructiveCommand(command: string): boolean {
-  return /(?:^|[\s;&|(=`/])(?:rm|rmdir|shred|unlink)(?:\s|$)|(?:^|[\s;&|(])(?:del|erase|rd)\s+\S|\btruncate\s+(?:-s|--size)\b|\bfind\b[^\n]*\s-delete(?:\s|$)|\bxargs\b[^\n]*\s(?:rm|rmdir)\b|git\s+(?:reset\s+--hard|clean\b|checkout\s+(?:--|\.)|restore\b|switch\s+--force|branch\s+-D\b)|(?:^|[\s;&|(])\bdd\b[^\n]*\bof=|\b(?:mkfs(?:\.\w+)?|wipefs)\b|\b(?:DROP\s+TABLE|DROP\s+DATABASE|TRUNCATE\s+TABLE|DELETE\s+FROM)\b|\bremove-item\b/i.test(command);
+  if (DESTRUCTIVE_SEGMENT_REGEX.test(command)) return true;
+  for (const segment of splitSegments(tokenizeShell(command))) {
+    const words = segment.tokens.filter((tok): tok is WordToken => tok.kind === "word");
+    if (isDestructiveTokenSegment(words)) return true;
+  }
+  return false;
 }
 
 /**
  * POSIX locations that are never workspace roots: pseudo filesystems (a Git
- * snapshot of /dev or /proc hangs or fails) and system binary directories.
- * `> /dev/null` alone otherwise turned /dev into a deep-tracking snapshot root.
+ * snapshot of /dev or /proc hangs or fails), system config/binaries, and
+ * top-level shared/mount containers (`/tmp`, `/var`, `/mnt/c`).
  */
-const NON_WORKSPACE_PREFIXES = ["/dev/", "/proc/", "/sys/", "/run/", "/usr/bin/", "/usr/sbin/", "/bin/", "/sbin/"];
+const NON_WORKSPACE_PREFIXES = [
+  "/dev/",
+  "/proc/",
+  "/sys/",
+  "/run/",
+  "/etc/",
+  "/usr/bin/",
+  "/usr/sbin/",
+  "/bin/",
+  "/sbin/",
+  "/boot/",
+  "/lost+found/",
+];
+
+const NON_WORKSPACE_EXACT_ROOTS = new Set([
+  "/tmp",
+  "/var",
+  "/var/tmp",
+  "/var/log",
+  "/var/cache",
+  "/mnt",
+  "/media",
+  "/opt",
+  "/usr",
+  "/home",
+  "/Users",
+]);
 
 export function isNonWorkspacePath(path: string): boolean {
   const normalized = path.endsWith("/") ? path : `${path}/`;
   return NON_WORKSPACE_PREFIXES.some((prefix) => normalized.startsWith(prefix));
+}
+
+export function isUnsafeRootContainer(canonical: string): boolean {
+  if (isNonWorkspacePath(canonical)) return true;
+  if (NON_WORKSPACE_EXACT_ROOTS.has(canonical)) return true;
+  if (/^\/(?:mnt|media|Volumes)\/[^/]+$/.test(canonical)) return true;
+  return false;
 }
 
 type WordToken = { kind: "word"; value: string; quoted: boolean };
@@ -409,6 +560,59 @@ function collectOperands(args: WordToken[], optionsWithArg: ReadonlySet<string> 
   return operands;
 }
 
+function resolveRawShellDir(raw: string, cwd: string, platform: string): string | undefined {
+  let value = raw.trim();
+  if (isDynamicOrNonPathToken(value)) return undefined;
+  const home = platform === "win32" ? process.env.USERPROFILE : process.env.HOME;
+  if (platform !== "win32" && home && (value === "~" || value.startsWith("~/"))) value = home + value.slice(1);
+  else if (value.startsWith("~")) return undefined;
+  const windows = platform === "win32" && !value.startsWith("/") && win32.isAbsolute(value);
+  return windows ? win32.normalize(value) : resolve(cwd, value);
+}
+
+function collectTransferHints(
+  operands: string[],
+  targetDir: string | undefined,
+  baseDir: string,
+  platform: string,
+  srcIsFileTarget: boolean,
+  all: Set<string>,
+  addHint: (raw: string, isFileTarget?: boolean, base?: string) => string | undefined,
+): void {
+  if (targetDir) {
+    const dir = addHint(targetDir, false, baseDir);
+    for (const op of operands) {
+      addHint(op, srcIsFileTarget, baseDir);
+      if (dir) addHint(join(dir, basename(op)), true, baseDir);
+    }
+    return;
+  }
+  if (operands.length >= 2) {
+    const last = operands.at(-1)!;
+    const resolvedLast = resolveShellPath(last, baseDir, platform);
+    const destIsDir = resolvedLast !== undefined && existsSync(resolvedLast) && lstatSync(resolvedLast).isDirectory();
+    if (destIsDir && resolvedLast) {
+      all.add(resolvedLast);
+      for (let i = 0; i < operands.length - 1; i += 1) {
+        const src = operands[i]!;
+        addHint(src, srcIsFileTarget, baseDir);
+        addHint(join(resolvedLast, basename(src)), true, baseDir);
+      }
+      return;
+    }
+    if (srcIsFileTarget) {
+      for (const op of operands) addHint(op, true, baseDir);
+    } else {
+      for (let i = 0; i < operands.length - 1; i += 1) addHint(operands[i]!, false, baseDir);
+      addHint(last, true, baseDir);
+    }
+    return;
+  }
+  if (srcIsFileTarget) {
+    for (const op of operands) addHint(op, true, baseDir);
+  }
+}
+
 function parseBashHints(command: string, cwd: string, platform: string): { all: string[]; fileTargets: string[] } {
   const all = new Set<string>();
   const fileTargets = new Set<string>();
@@ -487,10 +691,11 @@ function parseBashHints(command: string, cwd: string, platform: string): { all: 
     if (cmd === "cd") {
       const operands = collectOperands(args);
       if (operands[0]) {
-        const target = addHint(operands[0], false, effectiveCwd);
+        addHint(operands[0], false, effectiveCwd);
+        const rawDir = resolveRawShellDir(operands[0], effectiveCwd, platform);
         // Only carry the new cwd into segments guaranteed to run after a successful
-        // `cd`. `cd sub || sed ...` runs sed in the ORIGINAL cwd when cd fails.
-        if (target && cdCarries) effectiveCwd = target;
+        // `cd`. Handle `cd ~` and `cd /` too even though they aren't workspace snapshot hints.
+        if (rawDir && cdCarries) effectiveCwd = rawDir;
       }
       continue;
     }
@@ -531,22 +736,7 @@ function parseBashHints(command: string, cwd: string, platform: string): { all: 
         } else if (subCmd === "mv") {
           const dryRun = subArgs.some((t) => t.value === "-n" || t.value === "--dry-run");
           if (!dryRun) {
-            const operands = collectOperands(subArgs);
-            if (operands.length >= 2) {
-              const last = operands.at(-1)!;
-              const resolvedLast = resolveShellPath(last, gitCwd, platform);
-              const destIsDir = resolvedLast !== undefined && existsSync(resolvedLast) && lstatSync(resolvedLast).isDirectory();
-              if (destIsDir && resolvedLast) {
-                all.add(resolvedLast);
-                for (let i = 0; i < operands.length - 1; i += 1) {
-                  const src = operands[i]!;
-                  addHint(src, true, gitCwd);
-                  addHint(join(resolvedLast, basename(src)), true, gitCwd);
-                }
-              } else {
-                for (const op of operands) addHint(op, true, gitCwd);
-              }
-            }
+            collectTransferHints(collectOperands(subArgs), undefined, gitCwd, platform, true, all, addHint);
           }
         }
       }
@@ -558,70 +748,18 @@ function parseBashHints(command: string, cwd: string, platform: string): { all: 
       continue;
     }
 
-    if (cmd === "mv") {
+    if (cmd === "mv" || cmd === "cp" || cmd === "install") {
       let targetDir: string | undefined;
       for (let i = 0; i < args.length; i += 1) {
         const v = args[i]!.value;
         if (v === "-t" && i + 1 < args.length) targetDir = args[i + 1]!.value;
         else if (v.startsWith("--target-directory=")) targetDir = v.slice("--target-directory=".length);
       }
-      const operands = collectOperands(args, new Set(["-t", "-S", "--target-directory", "--suffix"]));
-      if (targetDir) {
-        const dir = addHint(targetDir, false);
-        for (const op of operands) {
-          addHint(op, true);
-          if (dir) addHint(join(dir, basename(op)), true);
-        }
-      } else if (operands.length >= 2) {
-        const last = operands.at(-1)!;
-        const resolvedLast = resolveShellPath(last, effectiveCwd, platform);
-        const destIsDir = resolvedLast !== undefined && existsSync(resolvedLast) && lstatSync(resolvedLast).isDirectory();
-        if (destIsDir && resolvedLast) {
-          all.add(resolvedLast);
-          for (let i = 0; i < operands.length - 1; i += 1) {
-            const src = operands[i]!;
-            addHint(src, true);
-            addHint(join(resolvedLast, basename(src)), true);
-          }
-        } else {
-          for (const op of operands) addHint(op, true);
-        }
-      } else {
-        for (const op of operands) addHint(op, true);
-      }
-      continue;
-    }
-
-    if (cmd === "cp" || cmd === "install") {
-      let targetDir: string | undefined;
-      for (let i = 0; i < args.length; i += 1) {
-        const v = args[i]!.value;
-        if (v === "-t" && i + 1 < args.length) targetDir = args[i + 1]!.value;
-        else if (v.startsWith("--target-directory=")) targetDir = v.slice("--target-directory=".length);
-      }
-      const operands = collectOperands(args, new Set(["-t", "-S", "-m", "-o", "-g", "--target-directory", "--suffix"]));
-      if (targetDir) {
-        const dir = addHint(targetDir, false);
-        for (const op of operands) {
-          addHint(op, false);
-          if (dir) addHint(join(dir, basename(op)), true);
-        }
-      } else if (operands.length >= 2) {
-        const last = operands.at(-1)!;
-        const resolvedLast = resolveShellPath(last, effectiveCwd, platform);
-        const destIsDir = resolvedLast !== undefined && existsSync(resolvedLast) && lstatSync(resolvedLast).isDirectory();
-        if (destIsDir && resolvedLast) {
-          all.add(resolvedLast);
-          for (let i = 0; i < operands.length - 1; i += 1) {
-            const src = operands[i]!;
-            addHint(src, false);
-            addHint(join(resolvedLast, basename(src)), true);
-          }
-        } else {
-          for (let i = 0; i < operands.length - 1; i += 1) addHint(operands[i]!, false);
-          addHint(last, true);
-        }
-      }
+      const opts = cmd === "mv"
+        ? new Set(["-t", "-S", "--target-directory", "--suffix"])
+        : new Set(["-t", "-S", "-m", "-o", "-g", "--target-directory", "--suffix"]);
+      const operands = collectOperands(args, opts);
+      collectTransferHints(operands, targetDir, effectiveCwd, platform, cmd === "mv", all, addHint);
       continue;
     }
 

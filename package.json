@@ -20,6 +20,10 @@
   },
   "files": [
     "index.ts",
+    "types.ts",
+    "snapshot-store.ts",
+    "workspace-roots.ts",
+    "targets.ts",
     "journal.ts",
     "prune.ts",
     "overlay.ts",

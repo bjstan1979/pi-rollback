@@ -523,3 +523,173 @@ test("prepareSshConfigDropins allows trusted symlinks, skips empty dir, and reje
   assert.match(bigRes.reason ?? "", /exceeds/i);
   assert.equal(existsSync(bigStaged), false);
 });
+
+
+test("host-mntns seals control files from uid tampering and hides env secrets from /proc/<pid>/cmdline", async (t) => {
+  const probe = probeOverlaySupport(true, "host-mntns");
+  if (!probe.supported || process.getuid?.() === 0) {
+    t.skip(`non-root host-mntns unavailable (${probe.reason})`);
+    return;
+  }
+  const cwd = mkdtempSync(join(tmpdir(), "pi-rb-ovl-seal-"));
+  cleanup.push(cwd);
+  writeFileSync(join(cwd, "file.txt"), "ok\n");
+
+  const secret = "sk-secret-token-never-in-cmdline-98765";
+  const chunks: string[] = [];
+  const res = await execInOverlay(
+    [
+      'base=$(awk \'$5 == "\'$(pwd -P)\'" && $9 == "overlay" { for (i=1;i<=NF;i++) if ($i ~ /upperdir=/) { sub(/.*upperdir=/, "", $i); sub(/,.*$/, "", $i); sub(/\\/upper$/, "", $i); print $i; exit } }\' /proc/self/mountinfo)',
+      'echo "BASE_FOUND=$([ -n "$base" ] && echo yes || echo no)"',
+      // Unprivileged user must NOT be able to delete mounted, overwrite pgid, or plant deleted.nul symlink.
+      'rm -f "$base/ctl/mounted" 2>/dev/null ; [ -e "$base/ctl/mounted" ] && echo "RM_MOUNTED=denied" || echo "RM_MOUNTED=ok"',
+      'echo 999999 > "$base/ctl/pgid" 2>/dev/null && echo "WRITE_PGID=ok" || echo "WRITE_PGID=denied"',
+      'ln -sf /etc/passwd "$base/ctl/deleted.nul" 2>/dev/null && echo "LINK_DEL=ok" || echo "LINK_DEL=denied"',
+      // Secrets must arrive in env without appearing in cmdline or leaking SUDO_* vars.
+      'echo "ENV_SECRET=$MY_TOP_SECRET"',
+      'echo "BAD_OPT_SKIPPED=$(printenv -- -badopt 2>/dev/null || echo none)"',
+      // Build search token dynamically so the command string itself doesn't contain the literal secret.
+      'needle="sk-secret-token-""never-in-cmdline-98765"',
+      'CMDLINE=$(tr "\\0" " " < /proc/$$/cmdline) ; case "$CMDLINE" in *"$needle"*) echo "IN_CMDLINE=yes" ;; *) echo "IN_CMDLINE=no" ;; esac',
+      'PARENT_CMDLINE=$(tr "\\0" " " < /proc/$PPID/cmdline 2>/dev/null || true) ; case "$PARENT_CMDLINE" in *"$needle"*) echo "IN_PARENT_CMDLINE=yes" ;; *) echo "IN_PARENT_CMDLINE=no" ;; esac',
+    ].join(" ; "),
+    cwd,
+    {
+      backend: "host-mntns",
+      env: {
+        PATH: process.env.PATH ?? "/usr/bin:/bin",
+        HOME: homedir(),
+        MY_TOP_SECRET: secret,
+        "-badopt": "ignored",
+        BASH_ENV: "",
+      },
+      onData: (b) => chunks.push(b.toString("utf8")),
+    },
+  );
+  try {
+    assert.equal(res.mounted, true);
+    const out = chunks.join("");
+    assert.match(out, /^BASE_FOUND=yes$/m);
+    assert.match(out, /^RM_MOUNTED=denied$/m);
+    assert.match(out, /^WRITE_PGID=denied$/m);
+    assert.match(out, /^LINK_DEL=denied$/m);
+    assert.match(out, new RegExp(`^ENV_SECRET=${secret}$`, "m"));
+    assert.match(out, /^IN_CMDLINE=no$/m);
+    assert.match(out, /^IN_PARENT_CMDLINE=no$/m);
+  } finally {
+    res.cleanup();
+  }
+});
+
+test("commitOverlay and overlay bootstrap refuse symlinked-directory escapes outside workspace", async (t) => {
+  const cwd = mkdtempSync(join(tmpdir(), "pi-rb-ovl-symesc-"));
+  const outside = mkdtempSync(join(tmpdir(), "pi-rb-ovl-outside-"));
+  const blobs = mkdtempSync(join(tmpdir(), "pi-rb-ovl-symesc-blobs-"));
+  cleanup.push(cwd, outside, blobs);
+
+  writeFileSync(join(outside, "precious.txt"), "do-not-delete\n");
+  symlinkSync(outside, join(cwd, "sub"));
+
+  // 1. Direct commitOverlay guard when deletedRelPaths tries to traverse through lowerdir symlink.
+  const craftedUpper = mkdtempSync(join(tmpdir(), "pi-rb-ovl-crafted-upper-"));
+  cleanup.push(craftedUpper);
+  assert.doesNotThrow(() => commitOverlay(cwd, craftedUpper, ["sub/precious.txt"], blobs));
+  assert.equal(readFileSync(join(outside, "precious.txt"), "utf8"), "do-not-delete\n");
+
+  // 2. End-to-end OverlayFS run: replacing symlink dir with a real dir must never delete outside files.
+  if (!isOverlaySupported()) {
+    t.skip("OverlayFS not supported on this host");
+    return;
+  }
+  const res = await execInOverlay(
+    'rm sub && mkdir sub && printf "local-only\\n" > sub/local.txt',
+    cwd,
+    { onData: () => {}, env: { ...process.env, BASH_ENV: "" } },
+  );
+  try {
+    assert.equal(res.mounted, true);
+    assert.equal(res.exitCode, 0);
+    assert.equal(res.deletedRelPaths.includes("sub/precious.txt"), false);
+    commitOverlay(cwd, res.upperDir, res.deletedRelPaths, blobs);
+    assert.equal(readFileSync(join(outside, "precious.txt"), "utf8"), "do-not-delete\n");
+    assert.equal(readFileSync(join(cwd, "sub", "local.txt"), "utf8"), "local-only\n");
+  } finally {
+    res.cleanup();
+  }
+});
+
+test("execInOverlay fails closed when prepareSshConfigDropins rejects in userns mode", async (t) => {
+  if (!isOverlaySupported(false, "userns") || process.getuid?.() === 0) {
+    t.skip("non-root userns OverlayFS required");
+    return;
+  }
+  const cwd = mkdtempSync(join(tmpdir(), "pi-rb-ovl-ssh-reject-"));
+  const sshSrc = mkdtempSync(join(tmpdir(), "pi-rb-ovl-ssh-src-"));
+  cleanup.push(cwd, sshSrc);
+  const badConf = join(sshSrc, "99-bad.conf");
+  writeFileSync(badConf, "StrictHostKeyChecking yes\n", { mode: 0o600 });
+  chmodSync(badConf, 0o000);
+  const canary = join(cwd, "should-not-exist.txt");
+
+  try {
+    const res = await execInOverlay(
+      "touch should-not-exist.txt",
+      cwd,
+      {
+        backend: "userns",
+        sshConfigSourceDir: sshSrc,
+        onData: () => {},
+        env: { ...process.env, BASH_ENV: "" },
+      },
+    );
+    try {
+      assert.equal(res.mounted, false);
+      assert.equal(res.exitCode, 125);
+      assert.equal(res.sshConfigStatus, "rejected");
+      assert.equal(existsSync(canary), false);
+    } finally {
+      res.cleanup();
+    }
+  } finally {
+    chmodSync(badConf, 0o600);
+  }
+});
+
+test("canUseOverlayForCwd blocks container roots and comma/colon tempParent, and commitOverlay handles 0000 modes", () => {
+  if (process.platform === "linux") {
+    assert.equal(canUseOverlayForCwd("/tmp"), false);
+    assert.equal(canUseOverlayForCwd("/etc"), false);
+    assert.equal(canUseOverlayForCwd("/mnt/c"), false);
+    const work = mkdtempSync(join(tmpdir(), "pi-rb-ovl-sub-"));
+    const commaTmp = join(tmpdir(), `pi-rb-comma,${Date.now()}`);
+    mkdirSync(commaTmp, { recursive: true });
+    cleanup.push(work, commaTmp);
+    assert.equal(canUseOverlayForCwd(work), true);
+    assert.equal(canUseOverlayForCwd(work, commaTmp), false);
+  }
+
+  // commitOverlay + rollback handle 0000 directories and 0000 files created in upperDir.
+  if (process.getuid?.() !== 0) {
+    const lower = mkdtempSync(join(tmpdir(), "pi-rb-ovl-000-low-"));
+    const upper = mkdtempSync(join(tmpdir(), "pi-rb-ovl-000-up-"));
+    const blobs = mkdtempSync(join(tmpdir(), "pi-rb-ovl-000-blob-"));
+    cleanup.push(lower, upper, blobs);
+    const lockedDir = join(upper, "locked");
+    mkdirSync(lockedDir, { mode: 0o700 });
+    const secretFile = join(lockedDir, "secret.txt");
+    writeFileSync(secretFile, "hidden\n", { mode: 0o000 });
+    chmodSync(lockedDir, 0o000);
+    try {
+      const { changes } = commitOverlay(lower, upper, [], blobs);
+      const committedFile = join(lower, "locked", "secret.txt");
+      assert.equal(lstatSync(join(lower, "locked")).mode & 0o777, 0o000);
+      chmodSync(join(lower, "locked"), 0o700);
+      assert.equal(lstatSync(committedFile).mode & 0o777, 0o000);
+      for (const ch of [...changes].reverse()) restoreFileState(ch.path, ch.before, blobs);
+      assert.equal(existsSync(committedFile), false);
+    } finally {
+      try { chmodSync(lockedDir, 0o700); } catch {}
+      try { chmodSync(join(lower, "locked"), 0o700); } catch {}
+    }
+  }
+});

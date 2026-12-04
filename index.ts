@@ -1,7 +1,5 @@
-import { createHash } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
-import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { existsSync, lstatSync } from "node:fs";
+import { join, resolve } from "node:path";
 import * as piCodingAgent from "@earendil-works/pi-coding-agent";
 import { getAgentDir, type BashOperations, type ExtensionAPI, type ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
@@ -10,32 +8,33 @@ import {
   bashPathHints,
   canonicalMutationPath,
   captureFileState,
+  defaultSnapshotRoot,
   type FileState,
   isDestructiveCommand,
   isHcomSandbox,
-  isNonWorkspacePath,
   isWithin,
   mutationPaths,
   restoreFileState,
   sameFileState,
+  verifyBlobIntegrity,
   verifyRestoreFileState,
 } from "./journal.js";
 import {
   assertSafeLayoutRoot,
   createLease,
   parsePruneConfig,
-  readPruneSettings,
   pruneSnapshots,
   readLastPruneAt,
+  readPruneSettings,
   refreshLease,
   releaseLease,
   touchActivity,
   touchLastPruneAt,
   validCandidateRelative,
   type LeaseHandle,
+  type PruneConfig,
   type PruneDependencies,
   type PruneMode,
-  type PruneConfig,
   type PruneReport,
 } from "./prune.js";
 import {
@@ -47,413 +46,100 @@ import {
   probeOverlaySupport,
   type OverlayBackendPreference,
 } from "./overlay.js";
+import {
+  CHECKPOINT_TYPE,
+  CONTEXT_MESSAGE_TYPE,
+  GENERATED_LABEL,
+  MUTATION_TYPE,
+  REDO_TYPE,
+  RESULT_TYPE,
+  ROLLBACK_RESULT_EVENT,
+  TURN_END_LABEL,
+  VERSION,
+  isRunStartLabel,
+  type BranchContext,
+  type Checkpoint,
+  type CheckpointContext,
+  type FileMutation,
+  type Mutation,
+  type PendingFile,
+  type PendingRoot,
+  type RedoRecord,
+  type ResolvedCheckpoint,
+  type RestoreOption,
+  type RollbackArgs,
+  type RollbackResult,
+  type RootMutation,
+  type RootState,
+  type SessionEntry,
+} from "./types.js";
+import {
+  capture,
+  restore,
+  safeHash,
+  sandboxStore,
+  sessionStore,
+  snapshotDir,
+  validateStagedPaths,
+} from "./snapshot-store.js";
+import {
+  addRoot,
+  parseWorkspaceRoots,
+  projectRoot,
+  readWorkspaceRoots,
+  unsafeSnapshotRoot,
+} from "./workspace-roots.js";
+import {
+  activeEntries,
+  activeRedo,
+  buildRestoreMenu,
+  checkpoints,
+  compactTimestamp,
+  currentSeq,
+  describeCheckpoint,
+  fileEditFailureStreak,
+  findCheckpoint,
+  formatCheckpointList,
+  formatRestoreMenu,
+  latestRollbackResult,
+  mutations,
+  parseRollbackArgs,
+  pickOption,
+  resolveLabelQuery,
+  resolvedCheckpoints,
+} from "./targets.js";
 
-const CHECKPOINT_TYPE = "pi-rollback-checkpoint";
-const MUTATION_TYPE = "pi-rollback-mutation";
-const RESULT_TYPE = "pi-rollback-result";
-const REDO_TYPE = "pi-rollback-redo";
-const CONTEXT_MESSAGE_TYPE = "pi-rollback-context";
-export const ROLLBACK_RESULT_EVENT = "pi-rollback:result";
-const SNAPSHOT_ROOT = join(homedir(), ".pi", "agent", "rollback-snapshots");
-const VERSION = 2;
-const RUN_START_LABEL = /^rollback-before-(\d+)-0$/;
-const isRunStartLabel = (label: string): boolean => RUN_START_LABEL.test(label);
-
-type RootState = { root: string; tree: string; storeBase: string };
-type Mutation = FileMutation | RootMutation;
-
-export interface Checkpoint {
-  version: typeof VERSION;
-  entryId: string;
-  seq: number;
-  label: string;
-  createdAt: number;
-  mode: "normal" | "sandbox";
-  sandbox?: RootState;
-}
-
-interface FileMutation {
-  version: typeof VERSION;
-  kind: "file";
-  seq: number;
-  path: string;
-  before: FileState;
-  after: FileState;
-  source: "tool" | "external";
-  createdAt: number;
-}
-
-interface RootMutation {
-  version: typeof VERSION;
-  kind: "root";
-  seq: number;
-  root: string;
-  before: string;
-  after: string;
-  storeBase: string;
-  source: "bash" | "external";
-  createdAt: number;
-}
-
-export interface RollbackArgs {
-  targetLabel?: string;
-  /** Free-form label query resolved against active checkpoints before rollback. */
-  labelQuery?: string;
-  targetEntryId?: string;
-  count?: number;
-  /** N turns back, landing at the end of the turn N back. */
-  turnCount?: number;
-  /** N agent runs back, landing at the start of that run. */
-  runCount?: number;
-  requestId?: string;
-  continuePrompt?: string;
-  summarize?: boolean;
-}
-
-export interface RollbackResult {
-  version: 1;
-  requestId?: string;
-  ok: boolean;
-  targetEntryId?: string;
-  targetLabel?: string;
-  files?: number;
-  error?: string;
-  createdAt: number;
-}
-
-interface RedoRecord {
-  version: 1;
-  sourceEntryId: string;
-  targetEntryId: string;
-  targetLabel: string;
-  mode: "normal" | "sandbox";
-  mutations?: Mutation[];
-  fileGuards?: Array<{ path: string; state: FileState }>;
-  rootGuards?: RootState[];
-  sandbox?: { root: string; rollbackTree: string; redoTree: string; storeBase: string };
-  createdAt: number;
-}
-
-interface ActiveRedo {
-  entryId: string;
-  data: RedoRecord;
-}
-
-interface SessionEntry {
-  id: string;
-  type: string;
-  customType?: string;
-  data?: unknown;
-  message?: {
-    role?: string;
-    content?: unknown;
-    toolCallId?: string;
-    tool_name?: string;
-    toolName?: string;
-    isError?: boolean;
-    is_error?: boolean;
-    details?: { isError?: boolean; error?: unknown; [key: string]: unknown };
-  };
-}
-
-type CheckpointContext = Pick<ExtensionCommandContext, "sessionManager" | "cwd" | "hasUI" | "ui">;
-type PendingFile = { path: string; before: FileState };
-type PendingRoot = { root: string; before: string; storeBase: string };
-
-export function safeHash(value: string): string {
-  return createHash("sha256").update(value).digest("hex").slice(0, 24);
-}
-
-export function snapshotDir(cwd: string, storeBase = SNAPSHOT_ROOT): string {
-  return join(storeBase, safeHash(cwd));
-}
-export function sessionStore(sessionId: string, layoutRoot = SNAPSHOT_ROOT): string {
-  return join(layoutRoot, "sessions", safeHash(sessionId));
-}
-const storeQueues = new Map<string, Promise<void>>();
-
-export function withStoreLock<T>(storeBase: string, fn: () => Promise<T>): Promise<T> {
-  const prev = storeQueues.get(storeBase) ?? Promise.resolve();
-  let release: () => void;
-  const barrier = new Promise<void>((r) => { release = r; });
-  storeQueues.set(storeBase, barrier);
-
-  return prev
-    .catch(() => {})
-    .then(fn)
-    .finally(() => {
-      release();
-      if (storeQueues.get(storeBase) === barrier) {
-        storeQueues.delete(storeBase);
-      }
-    });
-}
-
-function sandboxStore(cwd: string, sessionId: string): string {
-  return join(cwd, ".pi", ".rollback-snapshots", safeHash(sessionId));
-}
-
-async function git(pi: ExtensionAPI, cwd: string, args: string[], trim = true): Promise<string> {
-  const result = await pi.exec("git", args, { cwd, timeout: 30_000 });
-  if (result.code !== 0) throw new Error(result.stderr.trim() || `git ${args[0]} failed`);
-  return trim ? result.stdout.trim() : result.stdout;
-}
-
-function nestedStorePaths(root: string, gitDir: string): string[] {
-  return [...new Set([gitDir, dirname(gitDir), dirname(dirname(gitDir)), SNAPSHOT_ROOT]
-    .map((candidate) => relative(root, candidate))
-    .filter((path) => path && path !== ".." && !path.startsWith(`..${sep}`) && !isAbsolute(path))
-    .map((path) => path.split(sep).join("/")))];
-}
-
-/** Validate raw `git ls-files -z` output, without trimming literal file names. */
-export function validateStagedPaths(output: string, root: string, gitDir: string): void {
-  if (output && !output.endsWith("\0")) throw new Error("Snapshot refused: malformed staged-path listing (expected NUL termination)");
-  const stores = nestedStorePaths(root, gitDir);
-  for (const path of output ? output.slice(0, -1).split("\0") : []) {
-    if (!path || path.startsWith("/") || path.split("/").some((part) => part === ".." || part === ".")) {
-      throw new Error(`Snapshot refused: invalid staged path ${JSON.stringify(path)}`);
-    }
-    if (/(?:^|\/)\.pi\/(?:\.rollback-snapshots|agent\/rollback-snapshots)(?:\/|$)/.test(path)
-      || stores.some((store) => path === store || path.startsWith(`${store}/`))) {
-      throw new Error(`Snapshot refused: staged rollback snapshot store path ${JSON.stringify(path)}; no snapshot ref was created`);
-    }
-  }
-}
-
-function excludeNestedStore(root: string, gitDir: string): void {
-  const exclusions = ["**/.pi/.rollback-snapshots/", "**/.pi/agent/rollback-snapshots/",
-    // Gitignore patterns are not literal paths: quote metacharacters and spaces.
-    ...nestedStorePaths(root, gitDir).map((path) => `/${path.replace(/[\\*?\[\]!# ]/g, "\\$&")}/`)];
-  const unique = [...new Set(exclusions)];
-  mkdirSync(join(gitDir, "info"), { recursive: true, mode: 0o700 });
-  writeFileSync(join(gitDir, "info", "exclude"), `${unique.join("\n")}\n`, { mode: 0o600 });
-}
-
-async function stageSnapshot(pi: ExtensionAPI, cwd: string, gitDir: string): Promise<void> {
-  try {
-    rmSync(join(gitDir, "index.lock"), { force: true });
-  } catch {}
-  await git(pi, cwd, ["--git-dir", gitDir, "read-tree", "--empty"]);
-  const result = await pi.exec("git", ["--git-dir", gitDir, "--work-tree", cwd, "add", "--all", "--ignore-errors", "--", "."], { cwd, timeout: 30_000 });
-  if (result.code !== 0 && result.code !== 1) throw new Error(result.stderr.trim() || "git add failed");
-}
-
-async function captureInternal(pi: ExtensionAPI, cwd: string, storeBase: string): Promise<string> {
-  const gitDir = snapshotDir(cwd, storeBase);
-  if (!existsSync(gitDir) || !existsSync(join(gitDir, "HEAD"))) {
-    mkdirSync(gitDir, { recursive: true, mode: 0o700 });
-    await git(pi, cwd, ["--git-dir", gitDir, "--work-tree", cwd, "init"]);
-  }
-  excludeNestedStore(cwd, gitDir);
-  // ponytail: root snapshots include every non-ignored file; native file tools use the cheaper journal path.
-  await stageSnapshot(pi, cwd, gitDir);
-  validateStagedPaths(await git(pi, cwd, ["--git-dir", gitDir, "--work-tree", cwd, "ls-files", "-z"], false), cwd, gitDir);
-  const tree = await git(pi, cwd, ["--git-dir", gitDir, "write-tree"]);
-  await git(pi, cwd, ["--git-dir", gitDir, "update-ref", `refs/pi-rollback/trees/${tree}`, tree]);
-  touchActivity(/^[0-9a-f]{24}$/.test(storeBase.split(/[\\/]/).at(-1) ?? "") ? storeBase : gitDir);
-  return tree;
-}
-
-export async function capture(pi: ExtensionAPI, cwd: string, storeBase = SNAPSHOT_ROOT): Promise<string> {
-  return withStoreLock(storeBase, () => captureInternal(pi, cwd, storeBase));
-}
-
-/**
- * Paths that differ between two snapshot trees, split by what restoring `target`
- * must do with them. One `diff --name-status` replaces the previous per-path
- * `ls-tree` probe (2 Git processes per changed file).
- */
-async function changedPaths(
-  pi: ExtensionAPI,
-  cwd: string,
-  target: string,
-  from: string,
-  storeBase: string,
-): Promise<{ checkout: string[]; remove: string[] }> {
-  const gitDir = snapshotDir(cwd, storeBase);
-  const output = await git(pi, cwd, ["--literal-pathspecs", "--git-dir", gitDir, "diff", "--name-status", "-z", "--no-renames", target, from, "--", "."]);
-  const fields = output.split("\0").filter(Boolean);
-  const checkout: string[] = [];
-  const remove: string[] = [];
-  for (let index = 0; index + 1 < fields.length; index += 2) {
-    const status = fields[index]!;
-    const path = fields[index + 1]!;
-    // diff <target> <from>: "A" exists only in the current tree → delete it;
-    // anything else (M, D, T) must be checked out from the target tree.
-    (status.startsWith("A") ? remove : checkout).push(path);
-  }
-  return { checkout, remove };
-}
-
-const CHECKOUT_BATCH = 200;
-
-async function restoreTree(pi: ExtensionAPI, cwd: string, target: string, from: string, storeBase: string): Promise<number> {
-  const { checkout, remove } = await changedPaths(pi, cwd, target, from, storeBase);
-  const gitDir = snapshotDir(cwd, storeBase);
-  for (const path of [...checkout, ...remove]) {
-    const scoped = relative(cwd, resolve(cwd, path));
-    if (scoped.startsWith("..") || isAbsolute(scoped)) throw new Error(`Snapshot path escapes workspace: ${path}`);
-  }
-  for (const path of remove) rmSync(resolve(cwd, path), { recursive: true, force: true });
-  // --literal-pathspecs: file names containing `*`, `?`, `[` or a leading `:`
-  // were previously interpreted as globs / pathspec magic by `git checkout`.
-  for (let index = 0; index < checkout.length; index += CHECKOUT_BATCH) {
-    await git(pi, cwd, ["--literal-pathspecs", "--git-dir", gitDir, "--work-tree", cwd, "checkout", target, "--", ...checkout.slice(index, index + CHECKOUT_BATCH)]);
-  }
-  await git(pi, cwd, ["--git-dir", gitDir, "read-tree", target]);
-  return checkout.length + remove.length;
-}
-
-async function restoreInternal(
-  pi: ExtensionAPI,
-  cwd: string,
-  target: string,
-  storeBase: string,
-): Promise<{ files: number; before: string }> {
-  const current = await captureInternal(pi, cwd, storeBase);
-  try {
-    return { files: await restoreTree(pi, cwd, target, current, storeBase), before: current };
-  } catch (restoreError) {
-    try {
-      await restoreTree(pi, cwd, current, target, storeBase);
-    } catch (recoveryError) {
-      throw new AggregateError([restoreError, recoveryError], "Rollback failed and the original workspace state could not be restored");
-    }
-    throw restoreError;
-  }
-}
-
-export async function restore(
-  pi: ExtensionAPI,
-  cwd: string,
-  target: string,
-  storeBase = SNAPSHOT_ROOT,
-): Promise<{ files: number; before: string }> {
-  return withStoreLock(storeBase, () => restoreInternal(pi, cwd, target, storeBase));
-}
-
-// Helpers only require the local entry projection, including cached branch adapters.
-type BranchContext = {
-  sessionManager: {
-    getBranch(): ReturnType<ExtensionCommandContext["sessionManager"]["getBranch"]> | SessionEntry[];
-  };
+export {
+  ROLLBACK_RESULT_EVENT,
+  buildRestoreMenu,
+  capture,
+  fileEditFailureStreak,
+  parseRollbackArgs,
+  parseWorkspaceRoots,
+  resolveLabelQuery,
+  restore,
+  safeHash,
+  sessionStore,
+  snapshotDir,
+  unsafeSnapshotRoot,
+  validateStagedPaths,
+  type Checkpoint,
+  type RestoreOption,
+  type RollbackArgs,
+  type RollbackResult,
 };
-
-function activeEntries(ctx: BranchContext): SessionEntry[] {
-  return ctx.sessionManager.getBranch() as SessionEntry[];
-}
-
-function dataEntries<T>(ctx: BranchContext, customType: string): T[] {
-  return activeEntries(ctx)
-    .filter((entry) => entry.type === "custom" && entry.customType === customType)
-    .map((entry) => entry.data as T);
-}
-
-function mutations(ctx: BranchContext): Mutation[] {
-  return dataEntries<Mutation>(ctx, MUTATION_TYPE)
-    .filter((item) => item?.version === VERSION && (item.kind === "file" || item.kind === "root"))
-    .sort((a, b) => a.seq - b.seq);
-}
-
-function checkpoints(ctx: BranchContext): Checkpoint[] {
-  return dataEntries<Checkpoint>(ctx, CHECKPOINT_TYPE)
-    .filter((item) => item?.version === VERSION)
-    .sort((a, b) => a.createdAt - b.createdAt);
-}
-
-function activeRedo(ctx: BranchContext): ActiveRedo | undefined {
-  const entry = activeEntries(ctx).findLast((item) =>
-    item.type === "custom"
-    && item.customType === REDO_TYPE
-    && (item.data as RedoRecord | undefined)?.version === 1
-  );
-  return entry ? { entryId: entry.id, data: entry.data as RedoRecord } : undefined;
-}
-
-const MUTATION_TOOL_NAMES = new Set(["write", "edit", "ts_morph"]);
-
-/** Walk back from a tool result to the assistant call that produced it. */
-function findToolCall(
-  entries: readonly SessionEntry[],
-  resultIndex: number,
-  toolCallId: string | undefined,
-  toolName: string | undefined,
-): { name: string; args: Record<string, unknown> } | undefined {
-  for (let index = resultIndex - 1; index >= 0; index -= 1) {
-    const message = entries[index]?.message;
-    if (!message || message.role !== "assistant") continue;
-    const content = Array.isArray(message.content) ? message.content : [];
-    for (const block of content) {
-      if (!block || typeof block !== "object") continue;
-      const call = block as { type?: string; id?: string; name?: string; arguments?: unknown };
-      if (call.type !== "toolCall" && call.type !== "tool_call") continue;
-      const matches = toolCallId ? call.id === toolCallId : (!toolName || call.name === toolName);
-      if (!matches) continue;
-      return { name: call.name ?? toolName ?? "tool", args: (call.arguments ?? {}) as Record<string, unknown> };
-    }
-  }
-  return undefined;
-}
-
-function toolResultFailed(message: NonNullable<SessionEntry["message"]>): boolean {
-  return Boolean(message.isError || message.is_error || message.details?.isError || message.details?.error);
-}
-
-/**
- * Detect repeated failed file mutations: two consecutive failed attempts on the
- * same path (a successful mutation resets that path's streak). Used to nudge the
- * model toward a precise edit or rollback instead of stacking another patch.
- */
-export function fileEditFailureStreak(
-  entries: readonly SessionEntry[],
-  window = 24,
-): { path: string; failures: number } | undefined {
-  const streaks = new Map<string, number>();
-  // A success settles that target: older failures belong to a previous episode
-  // and must not resurface on the next scan.
-  const settled = new Set<string>();
-  let inspected = 0;
-  for (let index = entries.length - 1; index >= 0 && inspected < window; index -= 1) {
-    const message = entries[index]?.message;
-    if (!message || (message.role !== "toolResult" && message.role !== "tool_result")) continue;
-    const toolName = message.toolName ?? message.tool_name;
-    if (!toolName || !MUTATION_TOOL_NAMES.has(toolName)) continue;
-    const call = findToolCall(entries, index, message.toolCallId, toolName);
-    const target = typeof call?.args.path === "string"
-      ? call.args.path
-      : typeof call?.args.filePath === "string"
-        ? call.args.filePath
-        : toolName;
-    inspected += 1;
-    if (!toolResultFailed(message)) {
-      streaks.delete(target);
-      settled.add(target);
-      continue;
-    }
-    if (settled.has(target)) continue;
-    const failures = (streaks.get(target) ?? 0) + 1;
-    streaks.set(target, failures);
-    if (failures >= 2) return { path: target, failures };
-  }
-  return undefined;
-}
-
-function currentSeq(ctx: BranchContext): number {
-  return mutations(ctx).reduce((max, item) => Math.max(max, item.seq), 0);
-}
-
-function appendMutation(pi: ExtensionAPI, ctx: CheckpointContext, mutation: Omit<FileMutation, "version" | "seq" | "createdAt"> | Omit<RootMutation, "version" | "seq" | "createdAt">): Mutation {
-  const entry = { ...mutation, version: VERSION, seq: currentSeq(ctx) + 1, createdAt: Date.now() } as Mutation;
-  pi.appendEntry(MUTATION_TYPE, entry);
-  return entry;
-}
 
 function notify(ctx: CheckpointContext, message: string): void {
   if (ctx.hasUI) ctx.ui.notify(message, "warning");
 }
 
-async function saveCheckpoint(pi: ExtensionAPI, ctx: CheckpointContext, label: string, sandboxed: boolean, labeledEntries: Set<string> = new Set()): Promise<Checkpoint | undefined> {
+async function saveCheckpoint(
+  pi: ExtensionAPI,
+  ctx: CheckpointContext,
+  label: string,
+  sandboxed: boolean,
+  labeledEntries: Set<string> = new Set(),
+): Promise<Checkpoint | undefined> {
   const entryId = ctx.sessionManager.getLeafId();
   if (!entryId) return undefined;
   const checkpoint: Checkpoint = {
@@ -480,460 +166,47 @@ async function saveCheckpoint(pi: ExtensionAPI, ctx: CheckpointContext, label: s
   return checkpoint;
 }
 
-function humanTarget(value: string): Pick<RollbackArgs, "count" | "targetEntryId" | "targetLabel" | "runCount" | "turnCount" | "labelQuery"> {
-  const input = value.trim();
-  if (!input) return { count: 1 };
-  if (/^\d+$/.test(input)) return { count: Number(input) };
-  if (input.startsWith("entry:")) {
-    const targetEntryId = input.slice("entry:".length).trim();
-    if (!targetEntryId) throw new Error("Missing entry id after entry:");
-    return { targetEntryId };
-  }
-  const runMatch = /^runs?\s+(\d+)$/i.exec(input);
-  if (runMatch) return { runCount: Number(runMatch[1]) };
-  const turnMatch = /^turns?\s+(\d+)$/i.exec(input);
-  if (turnMatch) return { turnCount: Number(turnMatch[1]) };
-  // Free-form label, spaces allowed. Use the explicit `label:` prefix only to
-  // disambiguate a label that itself looks like another target form.
-  const targetLabel = input.startsWith("label:") ? input.slice("label:".length).trim() : input;
-  if (!targetLabel) throw new Error("Missing rollback target");
-  return { labelQuery: targetLabel };
-}
-
-/** Resolve a free-form label query to an exact active checkpoint label. */
-export function resolveLabelQuery(all: Checkpoint[], query: string): string {
-  const trimmed = query.trim();
-  if (!trimmed) throw new Error("Missing rollback target");
-  const exact = all.findLast((checkpoint) => checkpoint.label === trimmed);
-  if (exact) return exact.label;
-  const lower = trimmed.toLowerCase();
-  const caseInsensitive = all.findLast((checkpoint) => checkpoint.label.toLowerCase() === lower);
-  if (caseInsensitive) return caseInsensitive.label;
-  const matches = [...new Set(all.filter((checkpoint) => checkpoint.label.toLowerCase().includes(lower)).map((checkpoint) => checkpoint.label))];
-  if (matches.length === 1) return matches[0]!;
-  if (matches.length > 1) throw new Error(`Ambiguous checkpoint "${trimmed}" — candidates: ${matches.slice(-5).join(", ")}`);
-  throw new Error(`No checkpoint matching "${trimmed}". Run /checkpoints to list available checkpoints.`);
-}
-
-export function relativeTime(from: number, now = Date.now()): string {
-  const seconds = Math.max(0, Math.round((now - from) / 1000));
-  if (seconds < 60) return `${seconds}s ago`;
-  const minutes = Math.floor(seconds / 60);
-  if (minutes < 60) return `${minutes}m ago`;
-  const hours = Math.floor(minutes / 60);
-  if (hours < 24) return `${hours}h ago`;
-  return `${Math.floor(hours / 24)}d ago`;
-}
-
-function compactTimestamp(now = new Date()): string {
-  const pad = (value: number) => String(value).padStart(2, "0");
-  return `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
-}
-
-function describeCheckpoint(checkpoint: Checkpoint): string {
-  const turn = /^rollback-(before|after)-(\d+)-(\d+)$/.exec(checkpoint.label);
-  if (turn) return `run ${turn[2]} turn ${turn[3]} ${turn[1] === "before" ? "start" : "end"} · auto`;
-  if (checkpoint.label.startsWith("auto-before-destructive")) return "before destructive command · auto";
-  return checkpoint.label;
-}
-
-const AUTO_TURN_LABEL = /^rollback-(before|after)-\d+-\d+$/;
-const TURN_END_LABEL = /^rollback-after-\d+-\d+$/;
-// Labels the extension generates itself; they carry no human/agent-meaningful name.
-const GENERATED_LABEL = /^(?:rollback-(?:before|after)-\d+-\d+|auto-before-destructive-\d+-\d+|checkpoint-\d{8}-\d{6})$/;
-
-function firstUserText(entry: SessionEntry): string {
-  const message = entry.message;
-  if (!message || message.role !== "user") return "";
-  const content = Array.isArray(message.content) ? message.content : [];
-  for (const block of content) {
-    if (block && typeof block === "object" && (block as { type?: string }).type === "text") {
-      const text = String((block as { text?: unknown }).text ?? "").trim();
-      if (text) return text;
-    }
-  }
-  return "";
-}
-
-function snippet(text: string, max = 48): string {
-  const collapsed = text.replaceAll(/\s+/g, " ").trim();
-  return collapsed.length > max ? `${collapsed.slice(0, max)}…` : collapsed;
-}
-
-export interface RestoreOption {
-  /** Line shown in the picker/list. */
-  display: string;
-  /** Exact args that restore this point. */
-  args: Pick<RollbackArgs, "targetEntryId">;
-  /** Human-typable command hint. */
-  command: string;
-  /** True when the option anchors on a user message. */
-  message?: string;
-}
-
-/**
- * Build the human-facing restore menu: one entry per user message (run start),
- * plus named checkpoints and destructive guards. Turn-level auto checkpoints
- * are deliberately collapsed — they carry no information a human can act on.
- */
-export function buildRestoreMenu(ctx: BranchContext, limit = 20): RestoreOption[] {
-  const all = resolvedCheckpoints(ctx);
-  const snippets = new Map<string, string>();
-  for (const entry of activeEntries(ctx)) {
-    const text = firstUserText(entry);
-    if (text) snippets.set(entry.id, snippet(text));
-  }
-  const starts = all.filter((checkpoint) => isRunStartLabel(checkpoint.label));
-  const latestRun = starts.length ? Number(RUN_START_LABEL.exec(starts.at(-1)!.label)![1]) : 0;
-  const options: RestoreOption[] = [];
-  for (const checkpoint of [...all].reverse()) {
-    const runStart = RUN_START_LABEL.exec(checkpoint.label);
-    if (runStart) {
-      const runNo = Number(runStart[1]);
-      const runCount = starts.length - starts.indexOf(checkpoint);
-      const message = snippets.get(checkpoint.entryId);
-      const ago = relativeTime(checkpoint.createdAt);
-      const current = runNo === latestRun ? " · current run" : "";
-      const display = message ? `“${message}” · ${ago}${current}` : `start of run ${runNo} · ${ago}${current}`;
-      options.push({ display, args: { targetEntryId: checkpoint.resolvedEntryId }, command: `/rollback run ${runCount}`, message });
-      continue;
-    }
-    if (checkpoint.label.startsWith("auto-before-destructive")) {
-      options.push({ display: `! before destructive command · ${relativeTime(checkpoint.createdAt)}`, args: { targetEntryId: checkpoint.resolvedEntryId }, command: `/rollback ${checkpoint.label}` });
-      continue;
-    }
-    if (AUTO_TURN_LABEL.test(checkpoint.label)) continue;
-    options.push({ display: `${checkpoint.label} · ${relativeTime(checkpoint.createdAt)}`, args: { targetEntryId: checkpoint.resolvedEntryId }, command: `/rollback ${checkpoint.label}` });
-  }
-  const visible = limit > 0 ? options.slice(0, limit) : options;
-  // The picker returns the chosen display string, so displays must be unique:
-  // two runs started with the same message ("continue") in the same minute
-  // previously both mapped to the first (newer) option.
-  const seen = new Map<string, number>();
-  for (const option of visible) {
-    const count = (seen.get(option.display) ?? 0) + 1;
-    seen.set(option.display, count);
-    if (count > 1) option.display = `${option.display} (#${count})`;
-  }
-  return visible;
-}
-
-/** Map a picker choice back to its option (displays are unique per menu). */
-function pickOption(menu: RestoreOption[], choice: string | undefined): RestoreOption | undefined {
-  return choice === undefined ? undefined : menu.find((item) => item.display === choice);
-}
-
-function formatRestoreMenu(ctx: BranchContext, filter?: string): string {
-  // Filter across the full history first, then cap; filtering the already
-  // truncated top-20 silently missed every older matching message or label.
-  let options = buildRestoreMenu(ctx, filter ? 0 : 20);
-  if (filter) {
-    const needle = filter.toLowerCase();
-    options = options.filter((option) => option.display.toLowerCase().includes(needle)).slice(0, 20);
-    if (!options.length) return `No restore points matching "${filter}".`;
-  }
-  if (!options.length) return "No restore points yet — save one with /checkpoint <label>.";
-  const lines = options.map((option, index) => `${String(index + 1).padStart(2)}. ${option.display}   (${option.command})`);
-  const parts = ["Restore points (newest first — one per message you sent):", ...lines.map((line) => `  ${line}`)];
-  parts.push("Instant: /rollback opens an interactive picker · /checkpoints all lists raw turn-level checkpoints");
-  return parts.join("\n");
-}
-
-function formatCheckpointList(ctx: CheckpointContext, now = Date.now(), view: { limit?: number; filter?: string } = {}): string {
-  const all = checkpoints(ctx);
-  if (!all.length) return "No rollback checkpoints yet — save one with /checkpoint <label>.";
-  let indexed = all.map((checkpoint, index) => ({ checkpoint, index }));
-  if (view.filter) {
-    const needle = view.filter.toLowerCase();
-    indexed = indexed.filter((item) => item.checkpoint.label.toLowerCase().includes(needle));
-    if (!indexed.length) return `No rollback checkpoints matching "${view.filter}".`;
-  }
-  const limit = view.limit ?? 20;
-  const visible = limit <= 0 ? indexed : indexed.slice(-limit);
-  const hidden = indexed.length - visible.length;
-  const starts = all.filter((item) => isRunStartLabel(item.label));
-  const lines = visible.map(({ checkpoint, index }) => {
-    const back = all.length - 1 - index;
-    const hints: string[] = [];
-    if (back >= 1) hints.push(`/rollback ${back}`);
-    if (isRunStartLabel(checkpoint.label)) {
-      const runCount = starts.length - starts.indexOf(checkpoint);
-      if (runCount >= 1) hints.push(`/rollback run ${runCount}`);
-    }
-    const hint = hints.length ? `   (${hints.join(" · ")})` : "";
-    return `${String(index + 1).padStart(2)}. ${describeCheckpoint(checkpoint)} · ${relativeTime(checkpoint.createdAt, now)}` + hint;
-  });
-  const header = view.filter ? `Rollback checkpoints matching "${view.filter}" (oldest → newest):` : "Rollback checkpoints (oldest → newest):";
-  const parts = [header, ...lines.map((line) => `  ${line}`)];
-  if (hidden > 0) parts.push(`  … ${hidden} older hidden — /checkpoints <n> shows the last n, /checkpoints all shows every entry, /checkpoints <text> filters by label`);
-  parts.push("Restore with: /rollback <label> · /rollback <n> (checkpoints back) · /rollback run <n> · /rollback turn <n> · /redo");
-  return parts.join("\n");
-}
-function jsonRollbackArgs(value: unknown): RollbackArgs {
-  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Rollback JSON must be an object");
-  const args = value as Record<string, unknown>;
-  const allowed = new Set(["targetLabel", "targetEntryId", "count", "turnCount", "runCount", "requestId", "continuePrompt", "summarize"]);
-  for (const key of Object.keys(args)) if (!allowed.has(key)) throw new Error(`Unknown rollback option: ${key}`);
-  for (const key of ["targetLabel", "targetEntryId", "requestId", "continuePrompt"]) {
-    if (args[key] !== undefined && typeof args[key] !== "string") throw new Error(`Rollback ${key} must be a string`);
-  }
-  for (const key of ["count", "turnCount", "runCount"]) {
-    if (args[key] !== undefined && (!Number.isSafeInteger(args[key]) || (args[key] as number) < 1)) {
-      throw new Error(`Rollback ${key} must be a positive integer`);
-    }
-  }
-  if (args.summarize !== undefined && typeof args.summarize !== "boolean") throw new Error("Rollback summarize must be a boolean");
-  return args as RollbackArgs;
-}
-
-export function parseRollbackArgs(raw: string): RollbackArgs {
-  const input = raw.trim();
-  if (!input) return { count: 1 };
-  if (input.startsWith("{")) return jsonRollbackArgs(JSON.parse(input));
-  const delimiter = input.match(/(?:^|\s+)--(?:\s+|$)/);
-  if (!delimiter || delimiter.index === undefined) return humanTarget(input);
-  const target = input.slice(0, delimiter.index).trim();
-  const continuePrompt = input.slice(delimiter.index + delimiter[0].length).trim();
-  if (!continuePrompt) throw new Error("Missing continuation prompt after --");
-  return { ...humanTarget(target), continuePrompt };
-}
-
-type ResolvedCheckpoint = Checkpoint & {
-  /** The session entry that holds this checkpoint; navigating here keeps it. */
-  resolvedEntryId: string;
-};
-
-/** Checkpoints paired with the branch entry that stores them (navigation target). */
-export function resolvedCheckpoints(ctx: BranchContext): ResolvedCheckpoint[] {
-  return activeEntries(ctx)
-    .filter((entry) => entry.type === "custom" && entry.customType === CHECKPOINT_TYPE)
-    .filter((entry) => (entry.data as Partial<Checkpoint> | undefined)?.version === VERSION)
-    .sort((a, b) => ((a.data as Checkpoint).createdAt - (b.data as Checkpoint).createdAt))
-    .map((entry) => ({ ...(entry.data as Checkpoint), resolvedEntryId: entry.id }));
-}
-
-/** An explicit selector that is blank after trim is invalid, not "no selector". */
-function presentSelector(value: string | undefined, name: "targetEntryId" | "targetLabel"): string | undefined {
-  if (value === undefined) return undefined;
-  if (!value.trim()) throw new Error(`Rollback ${name} is empty`);
-  return value;
-}
-
-function findCheckpoint(ctx: CheckpointContext, args: RollbackArgs): ResolvedCheckpoint {
-  const all = resolvedCheckpoints(ctx);
-  // Presence is `!== undefined`, not truthiness. `""` / `"  "` must be rejected
-  // here; a truthy check fell through to `count = 1` and silently restored the
-  // previous checkpoint.
-  const targetEntryId = presentSelector(args.targetEntryId, "targetEntryId");
-  const targetLabel = presentSelector(args.targetLabel, "targetLabel");
-  const counts = [args.count, args.runCount, args.turnCount].filter((value) => value !== undefined);
-  const selectors = (targetEntryId !== undefined ? 1 : 0) + (targetLabel !== undefined ? 1 : 0) + counts.length;
-  if (selectors > 1) throw new Error("Rollback target is ambiguous");
-  if (targetEntryId !== undefined) {
-    const found =
-      all.findLast((checkpoint) => checkpoint.resolvedEntryId === targetEntryId) ??
-      all.findLast((checkpoint) => checkpoint.entryId === targetEntryId);
-    if (found) return found;
-    throw new Error(`No active checkpoint for entry ${targetEntryId}`);
-  }
-  if (targetLabel !== undefined) {
-    const found = all.findLast((checkpoint) => checkpoint.label === targetLabel);
-    if (found) return found;
-    throw new Error(`No active checkpoint labelled ${targetLabel}`);
-  }
-  if (args.runCount !== undefined) {
-    const starts = all.filter((checkpoint) => isRunStartLabel(checkpoint.label));
-    const target = starts.length - args.runCount;
-    if (!Number.isInteger(args.runCount) || args.runCount < 1 || target < 0) {
-      throw new Error(`Can roll back at most ${starts.length} agent run(s)`);
-    }
-    return starts[target]!;
-  }
-  if (args.turnCount !== undefined) {
-    // turns=N undoes the last N completed turns: land at the end of the turn
-    // before them. The current turn has not ended yet, so `ends` holds the
-    // completed turns only.
-    const ends = all.filter((checkpoint) => TURN_END_LABEL.test(checkpoint.label));
-    const target = ends.length - 1 - args.turnCount;
-    // Undoing every completed turn has no "end of the turn before" to land on;
-    // the start checkpoint that precedes the first turn is the right target.
-    // Previously `/rollback turn 1` was refused after the session's first turn.
-    // Positional, not by createdAt: consecutive checkpoints often share a millisecond.
-    const firstEndIndex = ends.length ? all.indexOf(ends[0]!) : -1;
-    const firstStart = firstEndIndex > 0 ? all.slice(0, firstEndIndex).findLast((checkpoint) => isRunStartLabel(checkpoint.label)) : undefined;
-    const maxTurns = ends.length - (firstStart ? 0 : 1);
-    if (!Number.isInteger(args.turnCount) || args.turnCount < 1 || args.turnCount > maxTurns) {
-      throw new Error(`Can roll back at most ${Math.max(0, maxTurns)} turn(s)`);
-    }
-    return target >= 0 ? ends[target]! : firstStart!;
-  }
-  const count = args.count ?? 1;
-  const target = all.length - 1 - count;
-  if (!Number.isInteger(count) || count < 1 || target < 0) throw new Error(`Can roll back at most ${Math.max(0, all.length - 1)} checkpoint(s)`);
-  return all[target]!;
-}
-
-/**
- * Directory git can use as cwd. One `dirname` is not enough for
- * `mkdir -p /proj/newdir/sub && > /proj/newdir/sub/out.txt`: the parent still
- * does not exist, and `posix_spawn` ENOENT aborts the whole preflight before
- * `ctx.cwd` is snapshotted. Walk up to the nearest existing directory.
- */
-function rootDirectory(path: string): string {
-  let current = path;
-  for (;;) {
-    if (existsSync(current)) return statSync(current).isDirectory() ? current : dirname(current);
-    const parent = dirname(current);
-    if (parent === current) return current;
-    current = parent;
-  }
-}
-
-async function projectRoot(pi: ExtensionAPI, path: string): Promise<string> {
-  const directory = rootDirectory(path);
-  const result = await pi.exec("git", ["-C", directory, "rev-parse", "--show-toplevel"], { cwd: directory, timeout: 5_000 });
-  if (result.code === 0 && result.stdout.trim()) return result.stdout.trim();
-  if (existsSync(path) && statSync(path).isDirectory()) return path;
-  // The walk above only exists so `git -C` has a real cwd. If that ancestor is
-  // not a git toplevel, snapshotting it would cover /tmp or another tree far
-  // broader than `mkdir -p a/b`. Keep the immediate parent and let addRoot skip
-  // it when it does not exist yet.
-  return dirname(path);
-}
-
-function canonicalizePath(path: string): string {
-  const absolute = resolve(path);
-  return existsSync(absolute) ? realpathSync(absolute) : absolute;
-}
-
-function expandWorkspaceEntry(raw: string): string {
-  const trimmed = raw.trim();
-  if (trimmed === "~") return homedir();
-  if (trimmed.startsWith("~/") || (process.platform === "win32" && trimmed.startsWith("~\\"))) {
-    return join(homedir(), trimmed.slice(2));
-  }
-  return trimmed;
-}
-
-/**
- * Hard-forbidden snapshot roots. These can NEVER be opted in via
- * PI_ROLLBACK_WORKSPACE_ROOTS: `/`, `$HOME` itself, system pseudo-paths, and
- * the Pi agent directory (which is full of nested git repos and snapshots).
- */
-function isCanonicalWithin(parent: string, child: string): boolean {
-  const scoped = relative(parent, child);
-  return scoped === "" || (!scoped.startsWith("..") && !isAbsolute(scoped));
-}
-
-function isForbiddenSnapshotRoot(canonical: string, home: string): boolean {
-  if (dirname(canonical) === canonical) return true;
-  if (canonical === home) return true;
-  if (isNonWorkspacePath(canonical)) return true;
-  const protectedDirs = new Set<string>([
-    canonicalizePath(join(homedir(), ".pi", "agent")),
-    canonicalizePath(SNAPSHOT_ROOT),
-  ]);
-  try {
-    const activeAgentDir = getAgentDir();
-    if (activeAgentDir) protectedDirs.add(canonicalizePath(activeAgentDir));
-  } catch {}
-  if (process.env.PI_CODING_AGENT_DIR) {
-    const expanded = expandWorkspaceEntry(process.env.PI_CODING_AGENT_DIR);
-    if (expanded && isAbsolute(expanded)) protectedDirs.add(canonicalizePath(expanded));
-  }
-  for (const dir of protectedDirs) {
-    // Reject the agent/snapshot dir itself, any descendant inside it, AND any
-    // ancestor that would swallow it (e.g. ~/.pi). Pure path check avoids ENOENT.
-    if (isCanonicalWithin(dir, canonical) || isCanonicalWithin(canonical, dir)) return true;
-  }
-  return false;
-}
-
-export function parseWorkspaceRoots(raw: unknown): string[] {
-  let items: string[] = [];
-  if (Array.isArray(raw)) {
-    items = raw.filter((v): v is string => typeof v === "string");
-  } else if (typeof raw === "string") {
-    items = raw.split(new RegExp(`[${delimiter === ";" ? ";," : ":,"}\\n]+`));
-  } else {
-    return [];
-  }
-  const home = canonicalizePath(homedir());
-  const result = new Set<string>();
-  for (const item of items) {
-    const expanded = expandWorkspaceEntry(item);
-    if (!expanded || !isAbsolute(expanded)) continue;
-    const canonical = canonicalizePath(expanded);
-    if (isForbiddenSnapshotRoot(canonical, home)) continue;
-    result.add(canonical);
-  }
-  return [...result];
-}
-
-function readWorkspaceRoots(settingsPath: string, env: NodeJS.ProcessEnv = process.env): string[] {
-  if (env.PI_ROLLBACK_WORKSPACE_ROOTS !== undefined) {
-    return parseWorkspaceRoots(env.PI_ROLLBACK_WORKSPACE_ROOTS);
-  }
-  if (!existsSync(settingsPath)) return [];
-  try {
-    const parsed: unknown = JSON.parse(readFileSync(settingsPath, "utf8").replace(/^\uFEFF/, ""));
-    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return [];
-    return parseWorkspaceRoots((parsed as Record<string, unknown>).PI_ROLLBACK_WORKSPACE_ROOTS);
-  } catch {
-    return [];
-  }
-}
-
-/**
- * Roots a shell tree snapshot must never cover (`git add --all` of / or ~).
- * Paths strictly under $HOME are rejected by default, unless explicitly covered
- * by a declared clean workspace root in PI_ROLLBACK_WORKSPACE_ROOTS.
- */
-export function unsafeSnapshotRoot(root: string, workspaceRoots: readonly string[] = []): boolean {
-  const absolute = canonicalizePath(root);
-  const home = canonicalizePath(homedir());
-  // agentDir and the other forbidden roots stay unsafe even if (incorrectly)
-  // handed in through workspaceRoots, so a misconfiguration can never
-  // re-enable a full `git add --all` of the home/agent tree.
-  if (isForbiddenSnapshotRoot(absolute, home)) return true;
-  if (isWithin(home, absolute)) {
-    return !workspaceRoots.some((allowed) => {
-      const canonical = canonicalizePath(allowed);
-      if (isForbiddenSnapshotRoot(canonical, home)) return false;
-      if (!existsSync(canonical)) return false;
-      return isWithin(canonical, absolute);
-    });
-  }
-  return false;
-}
-
-function addRoot(roots: Set<string>, root: string, workspaceRoots: readonly string[] = []): void {
-  const absolute = resolve(root);
-  if (!existsSync(absolute) || unsafeSnapshotRoot(absolute, workspaceRoots)) return;
-  for (const existing of roots) if (isWithin(existing, absolute)) return;
-  for (const existing of [...roots]) if (isWithin(absolute, existing)) roots.delete(existing);
-  roots.add(absolute);
-}
-
 type AppliedState =
   | { kind: "file"; path: string; state: FileState }
   | { kind: "root"; root: string; tree: string; storeBase: string };
 
 /**
- * Apply one journaled mutation and return the exact state it replaced, so a
- * later failure can restore the workspace byte-for-byte. Replaying the
- * journaled `after`/`before` state is NOT equivalent: out-of-band edits made
- * after the mutation was recorded would be silently discarded.
+ * Preflight mutations in their exact replay order. When an earlier root restore
+ * in that same replay sequence already covers a subsequent file path (e.g. a tree
+ * snapshot turns a directory back into a file), skip the pre-root disk
+ * directory-collision check on that path while still checking blob integrity.
  */
-function preflightFileMutations(selected: readonly Mutation[], side: "before" | "after", sandboxed: boolean, cwd: string, blobRoot?: string): void {
+function preflightFileMutations(
+  selected: readonly Mutation[],
+  side: "before" | "after",
+  sandboxed: boolean,
+  cwd: string,
+  blobRoot?: string,
+): void {
+  const priorRoots: string[] = [];
   for (const mutation of selected) {
-    if (mutation.kind !== "file") continue;
+    if (mutation.kind === "root") {
+      priorRoots.push(mutation.root);
+      continue;
+    }
     if (sandboxed && !isWithin(cwd, mutation.path)) throw new Error(`Sandbox rollback refused external path: ${mutation.path}`);
-    verifyRestoreFileState(mutation.path, mutation[side], blobRoot);
+    if (priorRoots.some((root) => isWithin(root, mutation.path))) {
+      verifyBlobIntegrity(mutation[side], blobRoot);
+    } else {
+      verifyRestoreFileState(mutation.path, mutation[side], blobRoot);
+    }
   }
 }
 
-async function applyMutation(pi: ExtensionAPI, mutation: Mutation, side: "before" | "after", sandboxed: boolean, cwd: string, blobRoot?: string): Promise<{ files: number; undo?: AppliedState }> {
+async function applyMutation(
+  pi: ExtensionAPI,
+  mutation: Mutation,
+  side: "before" | "after",
+  sandboxed: boolean,
+  cwd: string,
+  blobRoot: string | undefined,
+  extraStores: readonly string[],
+): Promise<{ files: number; undo?: AppliedState }> {
   if (mutation.kind === "file") {
     if (sandboxed && !isWithin(cwd, mutation.path)) throw new Error(`Sandbox rollback refused external path: ${mutation.path}`);
     const undo: AppliedState = { kind: "file", path: mutation.path, state: captureFileState(mutation.path, blobRoot) };
@@ -941,16 +214,22 @@ async function applyMutation(pi: ExtensionAPI, mutation: Mutation, side: "before
     return { files: 1, undo };
   }
   if (sandboxed && resolve(mutation.root) !== resolve(cwd)) throw new Error(`Sandbox rollback refused external root: ${mutation.root}`);
-  const restored = await restore(pi, mutation.root, mutation[side], mutation.storeBase);
+  const restored = await restore(pi, mutation.root, mutation[side], mutation.storeBase, extraStores);
   return { files: restored.files, undo: { kind: "root", root: mutation.root, tree: restored.before, storeBase: mutation.storeBase } };
 }
 
-async function undoApplied(pi: ExtensionAPI, applied: AppliedState[], blobRoot: string | undefined, onError: (message: string) => void): Promise<number> {
+async function undoApplied(
+  pi: ExtensionAPI,
+  applied: AppliedState[],
+  blobRoot: string | undefined,
+  extraStores: readonly string[],
+  onError: (message: string) => void,
+): Promise<number> {
   let failures = 0;
   for (const state of [...applied].reverse()) {
     try {
       if (state.kind === "file") restoreFileState(state.path, state.state, blobRoot);
-      else await restore(pi, state.root, state.tree, state.storeBase);
+      else await restore(pi, state.root, state.tree, state.storeBase, extraStores);
     } catch (error) {
       failures += 1;
       onError(`Rollback recovery could not restore ${state.kind === "file" ? state.path : state.root}: ${String(error)}`);
@@ -959,26 +238,59 @@ async function undoApplied(pi: ExtensionAPI, applied: AppliedState[], blobRoot: 
   return failures;
 }
 
-async function captureRedoGuards(pi: ExtensionAPI, selected: Mutation[], blobRoot?: string): Promise<Pick<RedoRecord, "fileGuards" | "rootGuards">> {
+async function restoreAfterNavigateAbort(
+  pi: ExtensionAPI,
+  ctx: CheckpointContext,
+  sandboxBefore: string | undefined,
+  sandboxRef: { root: string; storeBase: string } | undefined,
+  applied: AppliedState[],
+  blobRoot: string | undefined,
+  extraStores: readonly string[],
+): Promise<void> {
+  if (sandboxBefore && sandboxRef) {
+    await restore(pi, sandboxRef.root, sandboxBefore, sandboxRef.storeBase, extraStores);
+  }
+  await undoApplied(pi, applied, blobRoot, extraStores, (message) => notify(ctx, message));
+}
+
+async function captureRedoGuards(
+  pi: ExtensionAPI,
+  selected: Mutation[],
+  blobRoot: string | undefined,
+  extraStores: readonly string[],
+): Promise<Pick<RedoRecord, "fileGuards" | "rootGuards">> {
   const files = new Map<string, FileState>();
   const roots = new Map<string, RootState>();
   for (const mutation of selected) {
-    if (mutation.kind === "file") files.set(mutation.path, captureFileState(mutation.path, blobRoot));
-    else roots.set(mutation.root, { root: mutation.root, tree: await capture(pi, mutation.root, mutation.storeBase), storeBase: mutation.storeBase });
+    if (mutation.kind === "file") {
+      if (!files.has(mutation.path)) files.set(mutation.path, captureFileState(mutation.path, blobRoot));
+    } else {
+      const key = `${resolve(mutation.root)}\0${resolve(mutation.storeBase)}`;
+      if (!roots.has(key)) {
+        roots.set(key, { root: mutation.root, tree: await capture(pi, mutation.root, mutation.storeBase, extraStores), storeBase: mutation.storeBase });
+      }
+    }
   }
   return {
     fileGuards: [...files].map(([path, state]) => ({ path, state })),
     rootGuards: [...roots.values()],
   };
 }
-async function assertRedoGuards(pi: ExtensionAPI, redo: RedoRecord, blobRoot?: string): Promise<void> {
+
+async function assertRedoGuards(
+  pi: ExtensionAPI,
+  redo: RedoRecord,
+  blobRoot: string | undefined,
+  extraStores: readonly string[],
+): Promise<void> {
   for (const guard of redo.fileGuards ?? []) {
     if (!sameFileState(captureFileState(guard.path, blobRoot), guard.state)) throw new Error(`Redo unavailable because ${guard.path} changed after rollback`);
   }
   for (const guard of redo.rootGuards ?? []) {
-    if (await capture(pi, guard.root, guard.storeBase) !== guard.tree) throw new Error(`Redo unavailable because ${guard.root} changed after rollback`);
+    if (await capture(pi, guard.root, guard.storeBase, extraStores) !== guard.tree) throw new Error(`Redo unavailable because ${guard.root} changed after rollback`);
   }
 }
+
 export interface RollbackExtensionOptions {
   normalLayoutRoot?: string;
   pruneDependencies?: PruneDependencies;
@@ -994,7 +306,8 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
   const sandboxed = isHcomSandbox();
   const deepTracking = process.env.PI_ROLLBACK_DEEP_TRACKING === "1";
   const guardDestructive = process.env.PI_ROLLBACK_GUARD_DESTRUCTIVE !== "0" && process.env.PI_ROLLBACK_GUARD_DESTRUCTIVE !== "false";
-  const normalLayoutRoot = options.normalLayoutRoot ?? SNAPSHOT_ROOT;
+  const normalLayoutRoot = options.normalLayoutRoot ?? defaultSnapshotRoot();
+  const extraStores = [normalLayoutRoot];
   const settingsPath = options.pruneSettingsPath ?? join(getAgentDir(), "settings.json");
   const workspaceRoots = options.workspaceRoots
     ? parseWorkspaceRoots(options.workspaceRoots)
@@ -1020,13 +333,6 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
   let currentTurnIndex = 0;
   let guardedTurn: string | undefined;
   let unsafeRootWarned = false;
-  // Context notes: the last rollback outcome and the named restore points, so
-  // the model can observe that rollback is available and that it worked. Each
-  // note is delivered at most ONCE per change, never per request: `context`
-  // runs for every request (119 in one 2026-10-18 session), and re-appending an
-  // unchanged note repeated it in nearly every request (~50 tokens each) while
-  // the model spent reasoning steps deciding it was "just a reminder" rather
-  // than a user message.
   const emittedResultKeys = new Set<string>();
   let emittedPointsSignature: string | undefined;
   let emittedNudgePath: string | undefined;
@@ -1046,9 +352,6 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
     return { root: normalLayoutRoot, mode: "normal", candidate: `sessions/${sessionHash}` };
   };
 
-  // The session tree is append-only, so the referenced-store scan only needs to
-  // re-run when entries were added. protectCurrent runs on every tool call and
-  // turn boundary; rescanning the full tree each time was O(entries) per call.
   let referencedMemo: { key: string; entries: number; value: Set<string> } | undefined;
   const referencedCandidates = (ctx: CheckpointContext, layout: ReturnType<typeof layoutFor>): Set<string> => {
     const entries = ctx.sessionManager.getEntries() as SessionEntry[];
@@ -1058,7 +361,7 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
     const addStore = (storeBase: unknown, root?: unknown): void => {
       if (typeof storeBase !== "string") return;
       const absoluteStore = resolve(storeBase);
-      let candidate = relative(layout.root, absoluteStore).replaceAll("\\", "/");
+      let candidate = relativeSafe(layout.root, absoluteStore);
       if (layout.mode === "normal" && candidate === "" && typeof root === "string") candidate = safeHash(root);
       if (validCandidateRelative(layout.mode, candidate)) referenced.add(candidate);
     };
@@ -1111,6 +414,27 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
     }
   };
 
+  const touchSessionActivityIfPresent = (ctx: CheckpointContext): void => {
+    if (sandboxed) return;
+    try {
+      const sessionDir = sessionStore(ctx.sessionManager.getSessionId(), normalLayoutRoot);
+      const st = existsSync(sessionDir) ? lstatSync(sessionDir) : undefined;
+      if (st && st.isDirectory() && !st.isSymbolicLink()) {
+        touchActivity(sessionDir, options.pruneDependencies?.now?.() ?? Date.now());
+      }
+    } catch {}
+  };
+
+  const appendMutationRecord = (
+    ctx: CheckpointContext,
+    mutation: Omit<FileMutation, "version" | "seq" | "createdAt"> | Omit<RootMutation, "version" | "seq" | "createdAt">,
+  ): Mutation => {
+    const entry = { ...mutation, version: VERSION, seq: currentSeq(ctx) + 1, createdAt: Date.now() } as Mutation;
+    pi.appendEntry(MUTATION_TYPE, entry);
+    if (entry.kind === "file") touchSessionActivityIfPresent(ctx);
+    return entry;
+  };
+
   const executePrune = async (ctx: CheckpointContext, honorInterval: boolean, notifyResult = true): Promise<PruneReport | undefined> => {
     await protectCurrentWithRetry(ctx);
     if (pruneConfig.warning && !pruneWarningShown) {
@@ -1146,29 +470,53 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
     if (notifyResult && report.errors.length) notify(ctx, `Rollback pruning warning: ${report.errors.join("; ")}`);
     return report;
   };
-  const flushPendingFiles = (ctx: CheckpointContext): void => {
-    for (const item of pendingFiles.values()) {
+
+  const flushPendingFiles = (ctx: CheckpointContext, onlyOrigin?: "tool" | "bash"): void => {
+    for (const [key, item] of [...pendingFiles.entries()]) {
+      if (onlyOrigin && item.origin !== onlyOrigin) continue;
+      pendingFiles.delete(key);
       try {
         const after = captureFileState(item.path, options.blobRoot);
-        if (!sameFileState(item.before, after)) appendMutation(pi, ctx, { kind: "file", path: item.path, before: item.before, after, source: "tool" });
+        if (!sameFileState(item.before, after)) appendMutationRecord(ctx, { kind: "file", path: item.path, before: item.before, after, source: "tool" });
       } catch (error) {
         notify(ctx, `Rollback could not record ${item.path}: ${String(error)}`);
       }
     }
-    pendingFiles.clear();
   };
 
   const flushPending = async (ctx: CheckpointContext): Promise<void> => {
     flushPendingFiles(ctx);
     for (const item of pendingRoots.values()) {
       try {
-        const after = await capture(pi, item.root, item.storeBase);
-        if (item.before !== after) appendMutation(pi, ctx, { kind: "root", root: item.root, before: item.before, after, storeBase: item.storeBase, source: "bash" });
+        const after = await capture(pi, item.root, item.storeBase, extraStores);
+        if (item.before !== after) appendMutationRecord(ctx, { kind: "root", root: item.root, before: item.before, after, storeBase: item.storeBase, source: "bash" });
       } catch (error) {
         notify(ctx, `Rollback could not record bash root ${item.root}: ${String(error)}`);
       }
     }
     pendingRoots.clear();
+  };
+
+  const captureBashFileHints = (
+    command: string,
+    cwd: string,
+    skipRoot?: string,
+    coveredRoots?: ReadonlySet<string>,
+  ): number => {
+    let added = 0;
+    for (const hint of bashFileMutationHints(command, cwd)) {
+      const target = canonicalMutationPath(hint, cwd);
+      if (skipRoot && isWithin(skipRoot, target)) continue;
+      if (coveredRoots && [...coveredRoots].some((root) => existsSync(root) && isWithin(root, target))) continue;
+      let st: ReturnType<typeof lstatSync> | undefined;
+      try { st = lstatSync(target); } catch {}
+      if (st && !st.isFile() && !st.isSymbolicLink()) continue;
+      if (!pendingFiles.has(target)) {
+        pendingFiles.set(target, { path: target, before: captureFileState(target, options.blobRoot), origin: "bash" });
+      }
+      added += 1;
+    }
+    return added;
   };
 
   const captureExternalChanges = async (ctx: CheckpointContext): Promise<void> => {
@@ -1180,7 +528,7 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
     for (const [path, before] of latestFiles) {
       try {
         const after = captureFileState(path, options.blobRoot);
-        if (!sameFileState(before, after)) appendMutation(pi, ctx, { kind: "file", path, before, after, source: "external" });
+        if (!sameFileState(before, after)) appendMutationRecord(ctx, { kind: "file", path, before, after, source: "external" });
       } catch (error) {
         notify(ctx, `Rollback could not inspect ${path}: ${String(error)}`);
       }
@@ -1194,97 +542,79 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
       protectCurrent(ctx);
       if (sandboxed) return;
       for (const path of mutationPaths(event.toolName, event.input, ctx.cwd, false)) {
-        if (!pendingFiles.has(path)) pendingFiles.set(path, { path, before: captureFileState(path, options.blobRoot) });
+        if (!pendingFiles.has(path)) pendingFiles.set(path, { path, before: captureFileState(path, options.blobRoot), origin: "tool" });
       }
       const isShell = event.toolName === "bash" || event.toolName === "powershell";
+      if (!isShell) return;
+      // Flush prior file-tool writes before capturing this bash command's pre-snapshots,
+      // so bash hints capture the true post-edit baseline as "bash" origin entries.
+      flushPendingFiles(ctx, "tool");
       const input = event.input && typeof event.input === "object" ? event.input as Record<string, unknown> : {};
-      const command = isShell && typeof input.command === "string" ? input.command : "";
-      // Destructive-command guard: before a plausibly irreversible shell command
-      // runs (once per turn), flush the journal, drop an auto checkpoint, and
-      // capture a workspace tree baseline so the damage is revertible even with
-      // deep tracking disabled. bash changes are otherwise unjournaled by default.
-      if (isShell && guardDestructive && command && isDestructiveCommand(command) && guardedTurn !== `${agentRun}:${currentTurnIndex}`) {
+      const command = typeof input.command === "string" ? input.command : "";
+      const overlayHandlesCwd = event.toolName === "bash" && overlayActive && canUseOverlayForCwd(ctx.cwd);
+      const turnKey = `${agentRun}:${currentTurnIndex}`;
+      const cwdRoot = resolve(ctx.cwd);
+      const canonicalCwd = existsSync(ctx.cwd) ? canonicalMutationPath(ctx.cwd, ctx.cwd) : cwdRoot;
+
+      if (guardDestructive && command && isDestructiveCommand(command)) {
+        const needsCheckpoint = guardedTurn !== turnKey;
         try {
-          await flushPending(ctx);
-          await saveCheckpoint(pi, ctx, `auto-before-destructive-${agentRun}-${currentTurnIndex}`, sandboxed, labeledEntries);
-          const root = resolve(ctx.cwd);
-          // Pi started in $HOME or / would make the baseline a `git add --all`
-          // of the whole home directory: it times out after 30s on every guarded
-          // turn. Keep the conversation checkpoint, skip the tree baseline.
-          if (unsafeSnapshotRoot(root, workspaceRoots)) {
-            // Tree snapshot is refused to keep snapshot size bounded, but still
-            // pre-snapshot statically resolvable file targets via lightweight blobs.
-            let blobTargets = 0;
-            for (const hint of bashFileMutationHints(command, ctx.cwd)) {
-              const target = canonicalMutationPath(hint, ctx.cwd);
-              if (existsSync(target)) {
-                const st = lstatSync(target);
-                if (!st.isFile() && !st.isSymbolicLink()) continue;
-              }
-              if (!pendingFiles.has(target)) pendingFiles.set(target, { path: target, before: captureFileState(target, options.blobRoot) });
-              blobTargets += 1;
-            }
-            if (!unsafeRootWarned) {
+          if (needsCheckpoint) {
+            await flushPending(ctx);
+            await saveCheckpoint(pi, ctx, `auto-before-destructive-${agentRun}-${currentTurnIndex}`, sandboxed, labeledEntries);
+          }
+          if (unsafeSnapshotRoot(cwdRoot, workspaceRoots)) {
+            const blobTargets = captureBashFileHints(command, ctx.cwd);
+            if (needsCheckpoint && !unsafeRootWarned) {
               unsafeRootWarned = true;
               const detail = blobTargets > 0
                 ? `a conversation checkpoint was saved and ${blobTargets} statically resolvable file target${blobTargets === 1 ? " was" : "s were"} pre-snapshotted as single-file blob${blobTargets === 1 ? "" : "s"}`
                 : "no workspace tree snapshot was taken and no file targets were statically resolvable; a conversation checkpoint was saved";
-              notify(ctx, `Rollback destructive guard: ${root} is too broad for a workspace snapshot; ${detail}`);
+              notify(ctx, `Rollback destructive guard: ${cwdRoot} is too broad for a workspace snapshot; ${detail}`);
             }
-          } else if (!pendingRoots.has(root)) {
+          } else if (overlayHandlesCwd) {
+            // OverlayFS captures cwd itself without needing an eager full git snapshot;
+            // still keep statically resolved file targets warm in pendingFiles.
+            captureBashFileHints(command, ctx.cwd);
+          } else if (!pendingRoots.has(cwdRoot)) {
             const storeBase = sessionStore(ctx.sessionManager.getSessionId(), normalLayoutRoot);
-            pendingRoots.set(root, { root, before: await capture(pi, root, storeBase), storeBase });
+            pendingRoots.set(cwdRoot, { root: cwdRoot, before: await capture(pi, cwdRoot, storeBase, extraStores), storeBase });
           }
-          guardedTurn = `${agentRun}:${currentTurnIndex}`;
+          if (needsCheckpoint) guardedTurn = turnKey;
         } catch (guardError) {
-          // Leave the turn unguarded so a later destructive command retries
-          // instead of losing protection for the rest of the turn.
           notify(ctx, `Rollback destructive guard skipped: ${String(guardError)}`);
         }
       }
-      if (!isShell || !deepTracking) return;
-      // Layer A + C: scoped git tree snapshots only for safe / whitelisted workspace roots.
+
+      if (!deepTracking) return;
       const roots = new Set<string>();
-      addRoot(roots, ctx.cwd, workspaceRoots);
-      for (const hint of bashPathHints(command, ctx.cwd)) addRoot(roots, await projectRoot(pi, canonicalMutationPath(hint, ctx.cwd)), workspaceRoots);
+      if (!overlayHandlesCwd) addRoot(roots, ctx.cwd, workspaceRoots);
+      for (const hint of bashPathHints(command, ctx.cwd)) {
+        const r = await projectRoot(pi, canonicalMutationPath(hint, ctx.cwd));
+        if (overlayHandlesCwd && isWithin(canonicalCwd, r) && isWithin(r, canonicalCwd)) continue;
+        addRoot(roots, r, workspaceRoots);
+      }
       for (const root of roots) {
         if (pendingRoots.has(root)) continue;
         const storeBase = sessionStore(ctx.sessionManager.getSessionId(), normalLayoutRoot);
-        pendingRoots.set(root, { root, before: await capture(pi, root, storeBase), storeBase });
+        pendingRoots.set(root, { root, before: await capture(pi, root, storeBase, extraStores), storeBase });
       }
-      // Layer B: for statically resolved file targets NOT already covered by a
-      // tree snapshot (e.g. inside an unwhitelisted $HOME subtree like ~/.pi/agent),
-      // pre-snapshot the exact files via lightweight content-addressed blobs (zero git objects).
       const coveredRoots = new Set([...roots, ...pendingRoots.keys()]);
-      for (const hint of bashFileMutationHints(command, ctx.cwd)) {
-        const target = canonicalMutationPath(hint, ctx.cwd);
-        if ([...coveredRoots].some((root) => existsSync(root) && isWithin(root, target))) continue;
-        if (existsSync(target)) {
-          const st = lstatSync(target);
-          if (!st.isFile() && !st.isSymbolicLink()) continue;
-        }
-        if (!pendingFiles.has(target)) pendingFiles.set(target, { path: target, before: captureFileState(target, options.blobRoot) });
-      }
+      captureBashFileHints(command, ctx.cwd, undefined, coveredRoots);
     } catch (error) {
       notify(ctx, `Rollback preflight skipped: ${String(error)}`);
     }
   });
 
   pi.on("session_start", async (_event, ctx) => {
-    // The extension instance outlives a single session in long-lived agents.
-    // Reset per-session bookkeeping so run/turn labels restart deterministically,
-    // and never flush captures that belong to the previous session's branch into
-    // the new session's journal.
     currentTurnIndex = 0;
     guardedTurn = undefined;
+    unsafeRootWarned = false;
     emittedPointsSignature = undefined;
     emittedNudgePath = undefined;
     emittedUsernsNote = false;
     labeledEntries.clear();
     referencedMemo = undefined;
-    // A resumed session already holds checkpoints. Continue its run numbering
-    // instead of restarting at 1: duplicated `rollback-before-1-0` labels made
-    // label lookups pick the wrong run and tagged old runs as "current run".
     agentRun = 0;
     emittedResultKeys.clear();
     try {
@@ -1294,7 +624,6 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
         const run = /^(?:rollback-(?:before|after)|auto-before-destructive)-(\d+)-\d+$/.exec(checkpoint.label);
         if (run) agentRun = Math.max(agentRun, Number(run[1]));
       }
-      // Do not replay rollback outcomes from an earlier process as news.
       const sessionEntries = typeof ctx.sessionManager.getEntries === "function"
         ? ctx.sessionManager.getEntries()
         : activeEntries(ctx);
@@ -1334,13 +663,6 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
     try {
       protectCurrent(ctx);
       await flushPending(ctx);
-      // Reconcile BEFORE the before-checkpoint, unconditionally. Out-of-band
-      // writes (commit formatting hooks, generators, any non-tool writer) land
-      // between turns; reconciling here makes the checkpoint seq reflect the
-      // true on-disk state, so a later rollback can never rewind a file to a
-      // stale pre-hook snapshot. (Previously gated behind deepTracking, which
-      // let commit-hook edits be silently destroyed by rollback — observed on
-      // 2026-09-30 with three 0.99.1 adaptation files.)
       await captureExternalChanges(ctx);
       await saveCheckpoint(pi, ctx, `rollback-before-${agentRun}-${currentTurnIndex}`, sandboxed, labeledEntries);
     } catch (error) {
@@ -1348,7 +670,7 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
     }
   });
 
-  pi.on("turn_end", async (event, ctx) => {
+  pi.on("turn_end", async (_event, ctx) => {
     try {
       protectCurrent(ctx);
       await flushPending(ctx);
@@ -1360,22 +682,8 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
 
   const clip = (value: string, max = 80): string => (value.length > max ? `${value.slice(0, max)}…` : value);
   const resultKey = (entryId: string, result: RollbackResult): string => `${entryId}:${result.createdAt}:${result.ok ? "ok" : "failed"}:${result.files ?? 0}`;
-  const latestRollbackResult = (entries: readonly SessionEntry[]): { entryId: string; data: RollbackResult } | undefined =>
-    entries.reduce<{ entryId: string; data: RollbackResult } | undefined>((latest, entry) => {
-      if (entry.type !== "custom" || entry.customType !== RESULT_TYPE) return latest;
-      const data = entry.data as RollbackResult | undefined;
-      return data?.version === 1 ? { entryId: entry.id, data } : latest;
-    }, undefined);
 
-  /**
-   * Notes the model otherwise never sees: a rollback truncates the branch (the
-   * call and its outcome vanish) and the result entry has no other consumer, so
-   * without this projection the model cannot tell whether a rollback happened,
-   * succeeded, or restored anything. Bounded: every line is emitted once per
-   * change and then dropped, so nothing lingers in later requests.
-   */
   const rollbackContextNote = (ctx: BranchContext): string | undefined => {
-    // `context` fires for every model request: read the branch once and reuse it.
     const entries = activeEntries(ctx);
     const branch: BranchContext = { sessionManager: { getBranch: () => entries } };
     const latest = latestRollbackResult(entries);
@@ -1453,19 +761,12 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
   const runRollback = async (args: RollbackArgs, ctx: ExtensionCommandContext): Promise<void> => {
     let target: ResolvedCheckpoint | undefined;
     try {
-      // Validate before any side effect: a rejected request must not append
-      // journal entries.
       if (args.requestId !== undefined && (!args.requestId.trim() || Buffer.byteLength(args.requestId, "utf8") > 128)) {
         throw new Error("Rollback requestId must be 1-128 bytes");
       }
+      await protectCurrentWithRetry(ctx);
       await ctx.waitForIdle();
       await flushPending(ctx);
-      // Reconcile journal with disk before resolving the target, so the
-      // selection covers out-of-band edits made within the current turn (e.g. a
-      // formatting hook firing after the last checkpoint). This used to run a
-      // second time *before* waitForIdle, while the agent could still be
-      // writing, and before pending tool captures were flushed — recording
-      // in-flight tool writes as "external" changes.
       await captureExternalChanges(ctx);
       target = findCheckpoint(ctx, args);
       const sourceEntryId = ctx.sessionManager.getLeafId();
@@ -1480,7 +781,7 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
       if (target.mode === "sandbox") {
         if (!sandboxed || !target.sandbox) throw new Error("Sandbox checkpoint can only be restored inside its sandbox workspace");
         if (resolve(target.sandbox.root) !== resolve(ctx.cwd)) throw new Error("Sandbox checkpoint belongs to another workspace");
-        const restored = await restore(pi, target.sandbox.root, target.sandbox.tree, target.sandbox.storeBase);
+        const restored = await restore(pi, target.sandbox.root, target.sandbox.tree, target.sandbox.storeBase, extraStores);
         files += restored.files;
         sandboxBefore = restored.before;
         redo = {
@@ -1496,7 +797,7 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
         preflightFileMutations(selected, "before", sandboxed, ctx.cwd, options.blobRoot);
         try {
           for (const mutation of selected) {
-            const outcome = await applyMutation(pi, mutation, "before", sandboxed, ctx.cwd, options.blobRoot);
+            const outcome = await applyMutation(pi, mutation, "before", sandboxed, ctx.cwd, options.blobRoot, extraStores);
             files += outcome.files;
             if (outcome.undo) applied.push(outcome.undo);
           }
@@ -1507,11 +808,11 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
             targetLabel: target.label,
             mode: "normal",
             mutations: [...selected].reverse(),
-            ...await captureRedoGuards(pi, selected, options.blobRoot),
+            ...await captureRedoGuards(pi, selected, options.blobRoot, extraStores),
             createdAt: Date.now(),
           };
         } catch (error) {
-          await undoApplied(pi, applied, options.blobRoot, (message) => notify(ctx, message));
+          await undoApplied(pi, applied, options.blobRoot, extraStores, (message) => notify(ctx, message));
           throw error;
         }
       }
@@ -1524,13 +825,11 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
           label: `rollback-${target.label}`,
         });
       } catch (error) {
-        if (sandboxBefore && target.sandbox) await restore(pi, target.sandbox.root, sandboxBefore, target.sandbox.storeBase);
-        await undoApplied(pi, applied, options.blobRoot, (message) => notify(ctx, message));
+        await restoreAfterNavigateAbort(pi, ctx, sandboxBefore, target.sandbox, applied, options.blobRoot, extraStores);
         throw error;
       }
       if (result.cancelled) {
-        if (sandboxBefore && target.sandbox) await restore(pi, target.sandbox.root, sandboxBefore, target.sandbox.storeBase);
-        await undoApplied(pi, applied, options.blobRoot, (message) => notify(ctx, message));
+        await restoreAfterNavigateAbort(pi, ctx, sandboxBefore, target.sandbox, applied, options.blobRoot, extraStores);
         publishRollbackResult({
           requestId: args.requestId,
           ok: false,
@@ -1565,7 +864,6 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
       publishRollbackResult({
         requestId: args.requestId,
         ok: false,
-        // Same id space as the success/cancel results (the checkpoint entry).
         targetEntryId: target?.resolvedEntryId,
         targetLabel: target?.label,
         error: message,
@@ -1589,23 +887,23 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
       if (redo.mode === "sandbox") {
         if (!sandboxed || !redo.sandbox) throw new Error("Sandbox redo can only run inside its original sandbox workspace");
         if (resolve(redo.sandbox.root) !== resolve(ctx.cwd)) throw new Error("Redo belongs to another sandbox workspace");
-        if (await capture(pi, redo.sandbox.root, redo.sandbox.storeBase) !== redo.sandbox.rollbackTree) {
+        if (await capture(pi, redo.sandbox.root, redo.sandbox.storeBase, extraStores) !== redo.sandbox.rollbackTree) {
           throw new Error("Redo unavailable because the sandbox workspace changed after rollback");
         }
-        const restored = await restore(pi, redo.sandbox.root, redo.sandbox.redoTree, redo.sandbox.storeBase);
+        const restored = await restore(pi, redo.sandbox.root, redo.sandbox.redoTree, redo.sandbox.storeBase, extraStores);
         files += restored.files;
         sandboxBefore = restored.before;
       } else {
-        await assertRedoGuards(pi, redo, options.blobRoot);
+        await assertRedoGuards(pi, redo, options.blobRoot, extraStores);
         preflightFileMutations(redo.mutations ?? [], "after", sandboxed, ctx.cwd, options.blobRoot);
         try {
           for (const mutation of redo.mutations ?? []) {
-            const outcome = await applyMutation(pi, mutation, "after", sandboxed, ctx.cwd, options.blobRoot);
+            const outcome = await applyMutation(pi, mutation, "after", sandboxed, ctx.cwd, options.blobRoot, extraStores);
             files += outcome.files;
             if (outcome.undo) applied.push(outcome.undo);
           }
         } catch (error) {
-          await undoApplied(pi, applied, options.blobRoot, (message) => notify(ctx, message));
+          await undoApplied(pi, applied, options.blobRoot, extraStores, (message) => notify(ctx, message));
           throw error;
         }
       }
@@ -1614,13 +912,11 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
       try {
         result = await ctx.navigateTree(redo.sourceEntryId, { summarize: false });
       } catch (error) {
-        if (sandboxBefore && redo.sandbox) await restore(pi, redo.sandbox.root, sandboxBefore, redo.sandbox.storeBase);
-        await undoApplied(pi, applied, options.blobRoot, (message) => notify(ctx, message));
+        await restoreAfterNavigateAbort(pi, ctx, sandboxBefore, redo.sandbox, applied, options.blobRoot, extraStores);
         throw error;
       }
       if (result.cancelled) {
-        if (sandboxBefore && redo.sandbox) await restore(pi, redo.sandbox.root, sandboxBefore, redo.sandbox.storeBase);
-        await undoApplied(pi, applied, options.blobRoot, (message) => notify(ctx, message));
+        await restoreAfterNavigateAbort(pi, ctx, sandboxBefore, redo.sandbox, applied, options.blobRoot, extraStores);
         throw new Error("Redo cancelled");
       }
       const restoredResult = latestRollbackResult(activeEntries(ctx));
@@ -1647,8 +943,6 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
       try {
         protectCurrent(ctx);
         let label = args.trim();
-        // Ask before waiting/flushing: the dialog is the slow, cancellable part,
-        // and the journal should be reconciled right before the checkpoint.
         if (!label && ctx.hasUI && typeof ctx.ui.input === "function") {
           const typed = await ctx.ui.input("Checkpoint label (optional)", "free-form, e.g. before the big refactor");
           if (typed === undefined) {
@@ -1675,6 +969,7 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
       if (!ctx.hasUI) return;
       const input = args.trim();
       try {
+        protectCurrent(ctx);
         if (!input && typeof ctx.ui.select === "function") {
           const menu = buildRestoreMenu(ctx);
           if (menu.length) {
@@ -1690,7 +985,6 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
                 ctx.ui.notify("Rollback cancelled", "info");
               }
             }
-            // Esc or declined confirm: fall through to the text listing.
           }
         }
         if (/^all$/i.test(input)) ctx.ui.notify(formatCheckpointList(ctx, Date.now(), { limit: 0 }), "info");
@@ -1701,6 +995,7 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
       }
     },
   });
+
   pi.registerCommand("rollback-prune", {
     description: "Run rollback snapshot retention policy now",
     handler: async (_args, ctx) => {
@@ -1815,17 +1110,11 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
         query.count === undefined && query.runCount === undefined && query.turnCount === undefined
         && query.targetLabel === undefined && query.targetEntryId === undefined
       ) {
-        // Default target: the start of the current agent run (the common
-        // "undo everything this run did" case).
         const starts = resolvedCheckpoints(ctx).filter((checkpoint) => isRunStartLabel(checkpoint.label));
         const latest = starts.at(-1);
         if (!latest) throw new Error("No agent run checkpoint to roll back to yet");
         target = latest;
       } else {
-        // Resolve NOW, against the history the model is looking at. The command
-        // runs only after the agent settles, and every turn that ends in the
-        // meantime appends checkpoints: a relative `turns`/`count` resolved later
-        // drifted (turns=1 then merely undid the final text-only reply turn).
         target = findCheckpoint(ctx, query);
       }
       const forwarded: RollbackArgs = { targetEntryId: target.resolvedEntryId };
@@ -1840,8 +1129,6 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
   });
 
   // Transactional OverlayFS bash wrapper (default on Linux when unprivileged OverlayFS is supported).
-  // Captures 100% of file creations, edits, renames, and deletions under cwd at O(changed bytes)
-  // with full rollback, while the whitelist + single-file blob path remains the safe fallback.
   const createBashDef = (piCodingAgent as Record<string, unknown>).createBashToolDefinition as
     | typeof piCodingAgent.createBashToolDefinition
     | undefined;
@@ -1857,13 +1144,22 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
           return createBashDef(effectiveCwd).execute(toolCallId, params, signal, onUpdate, ctx);
         }
         const localOps = createLocalBashOps();
+        const prepareFallbackRootSnapshot = async (command: string, execCwd: string): Promise<void> => {
+          const execRoot = resolve(execCwd);
+          if (unsafeSnapshotRoot(execRoot, workspaceRoots) || pendingRoots.has(execRoot)) return;
+          const needsRoot = deepTracking || (guardDestructive && isDestructiveCommand(command));
+          if (!needsRoot) return;
+          try {
+            const storeBase = sessionStore(ctx.sessionManager.getSessionId(), normalLayoutRoot);
+            pendingRoots.set(execRoot, { root: execRoot, before: await capture(pi, execRoot, storeBase, extraStores), storeBase });
+          } catch {}
+        };
         const overlayOps: BashOperations = {
           exec: async (command, execCwd, execOpts) => {
             if (!canUseOverlayForCwd(execCwd)) return localOps.exec(command, execCwd, execOpts);
-            // Flush any pending file-tool mutations (e.g. an earlier edit/write in
-            // the same turn) before OverlayFS runs, so commitOverlay + pendingFiles.delete
-            // never drops the pre-edit baseline.
-            if (pendingFiles.size > 0) flushPendingFiles(ctx);
+            // Flush only prior file-tool writes; keep this command's "bash" pre-snapshots
+            // in pendingFiles in case overlay falls back or bash mutates files outside cwd.
+            flushPendingFiles(ctx, "tool");
             let ovl;
             try {
               ovl = await execInOverlay(command, execCwd, {
@@ -1874,30 +1170,30 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
                 backend: overlayProbe?.backend,
               });
             } catch {
+              await prepareFallbackRootSnapshot(command, execCwd);
               return localOps.exec(command, execCwd, execOpts);
             }
             try {
+              if (ovl.sshConfigStatus === "rejected" || ovl.sshConfigStatus === "bind-failed" || ovl.sshConfigStatus === "remount-ro-failed") {
+                const msg = `OverlayFS refused execution (${ovl.sshConfigStatus}): ${ovl.sshConfigDetail ?? "ssh_config.d staging/bind failed"}\n`;
+                execOpts.onData(Buffer.from(msg, "utf8"));
+                return { exitCode: ovl.exitCode ?? 125 };
+              }
               if (!ovl.mounted && !ovl.aborted && !ovl.timedOut) {
-                // Mount failed before the user command ran: fall back cleanly.
-                // A timed-out command may have already run partially, so never
-                // re-execute it locally even if the mount marker was not written.
+                await prepareFallbackRootSnapshot(command, execCwd);
                 return localOps.exec(command, execCwd, execOpts);
               }
               if (ovl.aborted || ovl.timedOut) {
-                // Transactional abort (explicit cancel or timeout): discard upperdir,
-                // leave lowerdir untouched. A timed-out command is not a completed
-                // transaction, so never commit its partial upperdir writes.
                 return { exitCode: ovl.exitCode };
               }
               const resolvedCwd = resolve(execCwd);
-              const canonicalCwd = existsSync(execCwd) ? realpathSync(execCwd) : resolvedCwd;
-              // OverlayFS handles exact diffing for this cwd; drop redundant root pre-snapshot.
+              const canonicalCwd = canonicalMutationPath(execCwd, execCwd);
               pendingRoots.delete(resolvedCwd);
               pendingRoots.delete(canonicalCwd);
               const { changes, touchedPaths } = commitOverlay(canonicalCwd, ovl.upperDir, ovl.deletedRelPaths, options.blobRoot);
               for (const p of touchedPaths) pendingFiles.delete(p);
               for (const change of changes) {
-                appendMutation(pi, ctx, {
+                appendMutationRecord(ctx, {
                   kind: "file",
                   path: change.path,
                   before: change.before,
@@ -1913,6 +1209,15 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
         };
         return createBashDef(effectiveCwd, { operations: overlayOps }).execute(toolCallId, params, signal, onUpdate, ctx);
       },
-    } as any);
+    });
   }
+}
+
+function relativeSafe(layoutRoot: string, absoluteStore: string): string {
+  const rel = resolve(absoluteStore);
+  const root = resolve(layoutRoot);
+  if (rel === root) return "";
+  const prefix = root.endsWith("/") || root.endsWith("\\") ? root : `${root}${process.platform === "win32" ? "\\" : "/"}`;
+  if (!rel.startsWith(prefix)) return "..";
+  return rel.slice(prefix.length).replaceAll("\\", "/");
 }

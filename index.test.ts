@@ -145,7 +145,7 @@ function mockPi(): ExtensionAPI {
   return { exec } as ExtensionAPI;
 }
 
-function harness(cwd: string, options: { sandboxed?: boolean; deepTracking?: boolean; guardDestructive?: boolean; workspaceRoots?: string[]; sendUserMessageError?: Error; pruneSettings?: Record<string, unknown>; selectChoice?: string | undefined; selectResolver?: (choices: string[]) => string | undefined; confirmValue?: boolean; inputValue?: string | undefined; noUI?: boolean; execImpl?: typeof exec } = {}) {
+function harness(cwd: string, options: { sandboxed?: boolean; deepTracking?: boolean; guardDestructive?: boolean; overlayBash?: boolean; workspaceRoots?: string[]; sendUserMessageError?: Error; pruneSettings?: Record<string, unknown>; selectChoice?: string | undefined; selectResolver?: (choices: string[]) => string | undefined; confirmValue?: boolean; inputValue?: string | undefined; noUI?: boolean; execImpl?: typeof exec } = {}) {
   cleanup.push(sessionStore("session-test"));
   const handlers: Record<string, (event: any, ctx: any) => Promise<any>> = {};
   const commands: Record<string, (args: string, ctx: any) => Promise<void>> = {};
@@ -208,6 +208,7 @@ function harness(cwd: string, options: { sandboxed?: boolean; deepTracking?: boo
     sessionManager: {
       getLeafId: () => leaf,
       getSessionId: () => "session-test",
+      getSessionFile: () => undefined,
       getBranch: branch,
       getEntries: () => entries,
     },
@@ -248,6 +249,7 @@ function harness(cwd: string, options: { sandboxed?: boolean; deepTracking?: boo
       blobRoot: testLayout("blobs"),
       pruneSettingsPath: join(pruneRoot, "settings.json"),
       workspaceRoots: options.workspaceRoots,
+      overlayBash: options.overlayBash,
     });
   } finally {
     if (oldMode === undefined) delete process.env.HCOM_WORKER_SANDBOX; else process.env.HCOM_WORKER_SANDBOX = oldMode;
@@ -1233,7 +1235,7 @@ test("destructive shell commands are auto-guarded and revertible by default", as
   cleanup.push(cwd, sessionStore("session-test"), snapshotDir(cwd, sessionStore("session-test")));
   const file = join(cwd, "demo.txt");
   writeFileSync(file, "precious\n");
-  const run = harness(cwd);
+  const run = harness(cwd, { overlayBash: false });
 
   await run.handlers.agent_start!({}, run.ctx);
   await run.handlers.turn_start!({ turnIndex: 0 }, run.ctx);
@@ -1252,11 +1254,7 @@ test("cancelled rollback restores the exact pre-rollback tree instead of the jou
   cleanup.push(cwd, snapshotDir(cwd));
   const file = join(cwd, "demo.txt");
   writeFileSync(file, "v1\n");
-  const run = harness(cwd, { deepTracking: true });
-
-  await run.handlers.agent_start!({}, run.ctx);
-  await run.handlers.turn_start!({ turnIndex: 0 }, run.ctx);
-  await run.commands.checkpoint!("base", run.ctx);
+  const run = harness(cwd, { deepTracking: true, overlayBash: false });
   // A shell write is journaled as a workspace tree snapshot.
   await run.handlers.tool_call!({ toolName: "bash", input: { command: "echo v2 > demo.txt" } }, run.ctx);
   writeFileSync(file, "v2\n");
@@ -1748,7 +1746,7 @@ test("whitelisted workspace root under $HOME restores bash mutations byte-for-by
   const generated = join(project, "generated.txt");
   writeFileSync(file, "export const version = 1;\n");
 
-  const run = harness(project, { deepTracking: true, workspaceRoots: [project] });
+  const run = harness(project, { deepTracking: true, overlayBash: false, workspaceRoots: [project] });
   await run.handlers.agent_start!({}, run.ctx);
   await run.handlers.turn_start!({ turnIndex: 0 }, run.ctx);
   await run.handlers.tool_call!({ toolName: "bash", input: { command: "python3 gen.py" } }, run.ctx);
@@ -1945,4 +1943,182 @@ test("audit regressions: ~/.pi ancestor rejected, non-existent agentDir safe, an
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+
+test("regression: overlayOps preserves bash pendingFiles on fallback and captures external file writes", async () => {
+  const cwd = mkdtempSync(join(tmpdir(), "pi-rb-c3-"));
+  const outside = mkdtempSync(join(tmpdir(), "pi-rb-c3-out-"));
+  cleanup.push(cwd, outside);
+  const extFile = join(outside, "external.txt");
+  writeFileSync(join(cwd, "in.txt"), "before-in\n");
+  writeFileSync(extFile, "before-ext\n");
+
+  // Enable deepTracking + destructive guard; point PI_ROLLBACK_WORKSPACE_ROOTS=none.
+  const run = harness(cwd, { deepTracking: true, overlayBash: true });
+  if (!run.toolDefs.bash) return; // Non-Linux or overlay disabled.
+
+  await run.handlers.agent_start!({}, run.ctx);
+  await run.handlers.turn_start!({ turnIndex: 0 }, run.ctx);
+  // Prior tool edit in same turn must flush separately without wiping bash pre-snapshots.
+  await run.handlers.tool_call!({ toolName: "write", input: { path: join(cwd, "in.txt") } }, run.ctx);
+  writeFileSync(join(cwd, "in.txt"), "edited-by-tool\n");
+
+  const hintedCmd = `echo overlay-in > in.txt && echo mutated-ext > ${extFile}`;
+  await run.handlers.tool_call!({ toolName: "bash", input: { command: hintedCmd } }, run.ctx);
+  await run.toolDefs.bash.execute("call-1", { command: hintedCmd }, undefined, undefined, run.ctx);
+  await run.handlers.turn_end!({ turnIndex: 0 }, run.ctx);
+
+  assert.equal(readFileSync(join(cwd, "in.txt"), "utf8"), "overlay-in\n");
+  assert.equal(readFileSync(extFile, "utf8"), "mutated-ext\n");
+
+  await run.commands.rollback!("turn 1", run.ctx);
+  assert.equal(readFileSync(join(cwd, "in.txt"), "utf8"), "before-in\n");
+  assert.equal(readFileSync(extFile, "utf8"), "before-ext\n");
+});
+
+test("regression: preflightFileMutations allows mixed file->dir rollback when a prior root restore clears the directory", async () => {
+  const cwd = mkdtempSync(join(tmpdir(), "pi-rb-r8-mixed-"));
+  cleanup.push(cwd, sessionStore("session-test"));
+  const filePath = join(cwd, "target.txt");
+  writeFileSync(filePath, "v1\n");
+
+  const run = harness(cwd, { deepTracking: true, overlayBash: false });
+  await run.handlers.agent_start!({}, run.ctx);
+  await run.handlers.turn_start!({ turnIndex: 0 }, run.ctx);
+  await run.commands.checkpoint!("start", run.ctx);
+
+  // seq 1: normal file write v1 -> v2
+  await run.handlers.tool_call!({ toolName: "write", input: { path: filePath } }, run.ctx);
+  writeFileSync(filePath, "v2\n");
+  await run.handlers.turn_end!({ turnIndex: 0 }, run.ctx);
+
+  // seq 2: shell root snapshot replaces file `target.txt` with a directory `target.txt/sub.txt`
+  await run.handlers.turn_start!({ turnIndex: 1 }, run.ctx);
+  await run.handlers.tool_call!({ toolName: "bash", input: { command: "rm target.txt && mkdir target.txt && echo dir > target.txt/sub.txt" } }, run.ctx);
+  rmSync(filePath);
+  mkdirSync(filePath);
+  writeFileSync(join(filePath, "sub.txt"), "dir\n");
+  await run.handlers.turn_end!({ turnIndex: 1 }, run.ctx);
+
+  // Descending rollback runs seq 2 (root restore) BEFORE seq 1 (file restore v2 -> v1);
+  // preflight must not falsely fail on current disk's target.txt directory!
+  await run.commands.rollback!("start", run.ctx);
+  assert.equal(statSync(filePath).isFile(), true);
+  assert.equal(readFileSync(filePath, "utf8"), "v1\n");
+});
+
+test("regression: checkpoint ordering follows branch order regardless of createdAt clock skew", async () => {
+  const cwd = mkdtempSync(join(tmpdir(), "pi-rb-r9-clock-"));
+  cleanup.push(cwd);
+  const run = harness(cwd, { overlayBash: false });
+
+  await run.commands.checkpoint!("first", run.ctx);
+  await run.commands.checkpoint!("second", run.ctx);
+  const cps = run.entries.filter((e) => e.customType === "pi-rollback-checkpoint");
+  assert.equal(cps.length, 2);
+  // Simulate backward NTP jump on second checkpoint.
+  cps[0].data.createdAt = 2_000_000;
+  cps[1].data.createdAt = 1_000_000;
+
+  // `count: 1` walks back 1 from newest (`second` -> `first`), NOT from `first` -> error.
+  await run.commands.rollback!("1", run.ctx);
+  const res = run.entries.filter((e) => e.customType === "pi-rollback-result").at(-1);
+  assert.equal(res.data.ok, true);
+  assert.equal(res.data.targetLabel, "first");
+});
+
+test("regression: 2nd destructive command in same turn still pre-snapshots blobs in $HOME and session_start resets unsafeRootWarned", async () => {
+  const home = realpathSync(homedir());
+  const messy = mkdtempSync(join(home, ".pi-rb-r10-multi-"));
+  cleanup.push(messy);
+  const a = join(messy, "a.txt");
+  const b = join(messy, "b.txt");
+  writeFileSync(a, "alpha\n");
+  writeFileSync(b, "beta\n");
+
+  const run = harness(messy);
+  await run.handlers.agent_start!({}, run.ctx);
+  await run.handlers.turn_start!({ turnIndex: 0 }, run.ctx);
+  await run.handlers.tool_call!({ toolName: "bash", input: { command: "rm -f a.txt" } }, run.ctx);
+  rmSync(a);
+  await run.handlers.tool_call!({ toolName: "bash", input: { command: "rm -f b.txt" } }, run.ctx);
+  rmSync(b);
+  await run.handlers.turn_end!({ turnIndex: 0 }, run.ctx);
+
+  await run.commands.rollback!("destructive", run.ctx);
+  assert.equal(readFileSync(a, "utf8"), "alpha\n");
+  assert.equal(readFileSync(b, "utf8"), "beta\n");
+
+  // Starting a new session resets unsafeRootWarned so user gets warned again in the new session.
+  await run.handlers.session_start!({}, run.ctx);
+  await run.handlers.agent_start!({}, run.ctx);
+  await run.handlers.turn_start!({ turnIndex: 0 }, run.ctx);
+  const beforeWarnCount = run.notifications.filter((n) => n.includes("too broad for a workspace snapshot")).length;
+  await run.handlers.tool_call!({ toolName: "bash", input: { command: "rm -f a.txt" } }, run.ctx);
+  const afterWarnCount = run.notifications.filter((n) => n.includes("too broad for a workspace snapshot")).length;
+  assert.equal(afterWarnCount, beforeWarnCount + 1);
+});
+
+test("regression: blobPath validates 64-hex digest, non-workspace containers are blocked, and {label} parses safely", async () => {
+  const cwd = mkdtempSync(join(tmpdir(), "pi-rb-r11-"));
+  cleanup.push(cwd);
+
+  // 1. Invalid blob digest throws before reading arbitrary path.
+  assert.throws(
+    () => restoreState(join(cwd, "out.txt"), { kind: "file", blob: "../../etc/passwd", mode: 0o644 }, testLayout("blobs")),
+    /Invalid rollback blob digest/,
+  );
+
+  // 2. Non-workspace root containers rejected as snapshot roots while subdir in /tmp allowed.
+  assert.equal(unsafeSnapshotRoot("/tmp"), true);
+  assert.equal(unsafeSnapshotRoot("/var/tmp"), true);
+  assert.equal(unsafeSnapshotRoot("/mnt/c"), true);
+  assert.equal(unsafeSnapshotRoot("/etc/ssh"), true);
+  assert.equal(unsafeSnapshotRoot(cwd), false);
+
+  // 3. Human label starting with `{` falls back cleanly while valid JSON with unknown keys still throws.
+  assert.deepEqual(parseRollbackArgs("{wip} milestone"), { labelQuery: "{wip} milestone" });
+  assert.throws(() => parseRollbackArgs('{"typo":1}'), /Unknown rollback option/);
+
+  // 4. OverlayActive skips redundant eager git capture on tool_call when bash tool is wrapped.
+  if (process.platform === "linux") {
+    const deepDir = mkdtempSync(join(tmpdir(), "pi-rb-r12-nogit-"));
+    cleanup.push(deepDir);
+    writeFileSync(join(deepDir, "x.txt"), "hi\n");
+    const run = harness(deepDir, { deepTracking: true, overlayBash: true });
+    if (run.toolDefs.bash) {
+      await run.handlers.agent_start!({}, run.ctx);
+      await run.handlers.turn_start!({ turnIndex: 0 }, run.ctx);
+      await run.handlers.tool_call!({ toolName: "bash", input: { command: "python3 gen.py" } }, run.ctx);
+      assert.equal(existsSync(join(run.pruneRoot, "sessions")), false, "overlayActive must not run eager git capture during tool_call");
+    }
+  }
+});
+
+test("regression: isDestructiveCommand handles escaped/quoted rm and git -C reset; bashPathHints updates cd ~; nestedStorePaths excludes custom root in cwd", async () => {
+  assert.equal(isDestructiveCommand("\\rm -f a.txt"), true);
+  assert.equal(isDestructiveCommand("'rm' -rf build"), true);
+  assert.equal(isDestructiveCommand("git -C repo reset --hard"), true);
+
+  const cwd = mkdtempSync(join(tmpdir(), "pi-rb-opt-"));
+  cleanup.push(cwd);
+  assert.deepEqual(
+    bashFileMutationHints("cd ~ && rm -f .pi-rb-dummy-nonexistent", cwd, "linux"),
+    [join(realpathSync(homedir()), ".pi-rb-dummy-nonexistent")],
+  );
+
+  // Custom normalLayoutRoot inside cwd stays excluded when passed as extraStore.
+  const customRoot = join(cwd, "custom-layout");
+  const storeBase = sessionSnapshotStore("opt-sess", join(customRoot, "sessions", "dummy"));
+  mkdirSync(join(customRoot, ".leases"), { recursive: true });
+  writeFileSync(join(customRoot, ".leases", "x.json"), "{}\n");
+  writeFileSync(join(cwd, "app.txt"), "ok\n");
+  const tree = await captureSnapshot(mockPi(), cwd, storeBase, [customRoot]);
+  const gitDir = snapshotDirectory(cwd, storeBase);
+  const listed = spawnSync("git", ["--git-dir", gitDir, "ls-tree", "-rz", "--name-only", tree], { encoding: "utf8" });
+  assert.equal(listed.status, 0);
+  const paths = listed.stdout.split("\0").filter(Boolean);
+  assert.equal(paths.includes("app.txt"), true);
+  assert.equal(paths.some((p) => p.startsWith("custom-layout/")), false);
 });

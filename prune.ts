@@ -8,10 +8,10 @@ import {
   renameSync,
   rmSync,
   unlinkSync,
-  writeFileSync,
   type Stats,
 } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { isWithin, writeAtomicFile } from "./journal.js";
 
 const HASH = /^[0-9a-f]{24}$/;
 const TOKEN = /^[0-9a-f]{32}$/;
@@ -225,29 +225,33 @@ function runtime(dependencies: PruneDependencies = {}) {
   };
 }
 
-function isContained(root: string, path: string): boolean {
-  const scoped = relative(resolve(root), resolve(path));
-  return scoped !== "" && !scoped.startsWith(`..${sep}`) && scoped !== ".." && !isAbsolute(scoped);
+const LOCK_GRACE_MS = 5_000;
+
+function tryLstat(path: string): Stats | undefined {
+  try {
+    return lstatSync(path);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
+  }
 }
 
 function ensureDirectory(path: string): void {
-  if (existsSync(path)) {
-    const stat = lstatSync(path);
+  const stat = tryLstat(path);
+  if (stat) {
     if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error(`Unsafe rollback pruning directory: ${path}`);
     return;
   }
   mkdirSync(path, { recursive: true, mode: 0o700 });
 }
 
-function atomicJson(path: string, value: unknown, token: string): void {
-  const temporary = join(dirname(path), `.tmp-${token}`);
-  writeFileSync(temporary, `${JSON.stringify(value)}\n`, { flag: "wx", mode: 0o600 });
-  try {
-    if (existsSync(path) && lstatSync(path).isSymbolicLink()) throw new Error(`Refusing symbolic-link metadata path: ${path}`);
-    renameSync(temporary, path);
-  } finally {
-    if (existsSync(temporary)) rmSync(temporary, { force: true });
-  }
+function atomicJson(path: string, value: unknown, token: string, stagingDir?: string): void {
+  writeAtomicFile(path, `${JSON.stringify(value)}\n`, {
+    mode: 0o600,
+    stagingDir,
+    tempPrefix: `.tmp-${token}-`,
+    refuseSymlink: true,
+  });
 }
 
 export function validCandidateRelative(mode: PruneMode, candidate: string): boolean {
@@ -261,7 +265,7 @@ export function validCandidateRelative(mode: PruneMode, candidate: string): bool
 export function assertSafeLayoutRoot(layoutRoot: string, containmentRoot?: string): void {
   const target = resolve(layoutRoot);
   if (!containmentRoot) {
-    if (existsSync(target) && lstatSync(target).isSymbolicLink()) throw new Error(`Unsafe symbolic-link rollback layout: ${target}`);
+    if (tryLstat(target)?.isSymbolicLink()) throw new Error(`Unsafe symbolic-link rollback layout: ${target}`);
     return;
   }
   const root = resolve(containmentRoot);
@@ -272,8 +276,7 @@ export function assertSafeLayoutRoot(layoutRoot: string, containmentRoot?: strin
   let current = root;
   for (const part of scoped.split(sep)) {
     current = join(current, part);
-    if (!existsSync(current)) continue;
-    if (lstatSync(current).isSymbolicLink()) throw new Error(`Unsafe symbolic-link rollback layout ancestor: ${current}`);
+    if (tryLstat(current)?.isSymbolicLink()) throw new Error(`Unsafe symbolic-link rollback layout ancestor: ${current}`);
   }
 }
 
@@ -314,38 +317,90 @@ function readJson(path: string): unknown {
   return JSON.parse(readFileSync(path, "utf8"));
 }
 
-function pruneLockActive(layoutRoot: string, dependencies: PruneDependencies): boolean {
-  const lockPath = join(layoutRoot, ".prune-lock");
-  if (!existsSync(lockPath)) return false;
-  const rt = runtime(dependencies);
-  let record: LockRecord;
+type PruneRuntime = ReturnType<typeof runtime>;
+
+/**
+ * Inspect an existing directory lock (`lockPath`) and reclaim it atomically only
+ * when its owner is provably dead or an empty lock dir has outlived `LOCK_GRACE_MS`.
+ * Guarded by a short-lived `.reclaim` dir and inode/owner re-checks so concurrent
+ * reclaimers can never steal a brand-new live lock.
+ */
+function inspectOrReclaimDirLock(lockPath: string, rt: PruneRuntime, label: string): "absent" | "active" {
+  const parent = dirname(lockPath);
+  const lockName = basename(lockPath);
+  const reclaimGuard = join(parent, `${lockName}-reclaim`);
+  const lst = tryLstat(lockPath);
+  if (!lst) return "absent";
+  if (!lst.isDirectory() || lst.isSymbolicLink()) {
+    throw new Error(`${label} is unreadable; refusing snapshot access: unsafe lock entry`);
+  }
+
+  let expectedOwner: string | undefined;
   try {
-    record = parseLock(readJson(join(lockPath, "owner.json")));
+    const record = parseLock(readJson(join(lockPath, "owner.json")));
+    if (rt.liveness(record.pid, record.startIdentity) !== "dead") return "active";
+    expectedOwner = record.owner;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-      try {
-        const stat = lstatSync(lockPath);
-        if (Date.now() - stat.mtimeMs <= 5_000) return true;
-        // Stale empty lock left by a crash between mkdirSync and atomicJson(owner.json).
-        const stalePath = join(layoutRoot, `.stale-prune-lock-${rt.token()}`);
-        renameSync(lockPath, stalePath);
-        rmSync(stalePath, { recursive: true, force: true });
-        return false;
-      } catch {
-        return existsSync(lockPath);
+      if (rt.now() - lst.mtimeMs <= LOCK_GRACE_MS) return "active";
+    } else {
+      throw new Error(`${label} is unreadable; refusing snapshot access: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  try {
+    mkdirSync(reclaimGuard, { mode: 0o700 });
+  } catch (guardErr) {
+    if ((guardErr as NodeJS.ErrnoException).code !== "EEXIST") return "active";
+    const guardStat = tryLstat(reclaimGuard);
+    if (!guardStat || rt.now() - guardStat.mtimeMs <= LOCK_GRACE_MS) return "active";
+    try {
+      const abandonedGuard = join(parent, `${lockName}-reclaim-stale-${rt.token()}`);
+      renameSync(reclaimGuard, abandonedGuard);
+      rmSync(abandonedGuard, { recursive: true, force: true });
+      mkdirSync(reclaimGuard, { mode: 0o700 });
+    } catch {
+      return "active";
+    }
+  }
+
+  try {
+    const curLst = tryLstat(lockPath);
+    if (!curLst) return "absent";
+    if (!curLst.isDirectory() || curLst.isSymbolicLink()) {
+      throw new Error(`${label} is unreadable; refusing snapshot access: unsafe lock entry`);
+    }
+    if (curLst.ino !== lst.ino || curLst.dev !== lst.dev) {
+      // Replaced concurrently by another process; re-evaluate without stealing.
+      return "active";
+    }
+    try {
+      const current = parseLock(readJson(join(lockPath, "owner.json")));
+      if (expectedOwner === undefined || current.owner !== expectedOwner || rt.liveness(current.pid, current.startIdentity) !== "dead") {
+        return "active";
+      }
+    } catch (recheckError) {
+      if ((recheckError as NodeJS.ErrnoException).code === "ENOENT") {
+        if (expectedOwner !== undefined || rt.now() - curLst.mtimeMs <= LOCK_GRACE_MS) return "active";
+      } else {
+        throw new Error(`${label} is unreadable; refusing snapshot access: ${recheckError instanceof Error ? recheckError.message : String(recheckError)}`);
       }
     }
-    throw new Error(`Rollback prune lock is unreadable; refusing snapshot access: ${String(error)}`);
-  }
-  if (rt.liveness(record.pid, record.startIdentity) !== "dead") return true;
-  const stalePath = join(layoutRoot, `.stale-prune-lock-${rt.token()}`);
-  try {
+    const stalePath = join(parent, `.stale-${lockName}-${rt.token()}`);
     renameSync(lockPath, stalePath);
     rmSync(stalePath, { recursive: true, force: true });
-  } catch (error) {
-    if (existsSync(lockPath)) throw error;
+    return "absent";
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return "absent";
+    throw err;
+  } finally {
+    try { rmSync(reclaimGuard, { recursive: true, force: true }); } catch {}
   }
-  return false;
+}
+
+function pruneLockActive(layoutRoot: string, dependencies: PruneDependencies): boolean {
+  const lockPath = join(layoutRoot, ".prune-lock");
+  return inspectOrReclaimDirLock(lockPath, runtime(dependencies), "Rollback prune lock") === "active";
 }
 
 export function createLease(layoutRoot: string, mode: PruneMode, candidate: string, dependencies: PruneDependencies = {}): LeaseHandle {
@@ -356,6 +411,8 @@ export function createLease(layoutRoot: string, mode: PruneMode, candidate: stri
   ensureDirectory(layoutRoot);
   const leases = join(layoutRoot, ".leases");
   ensureDirectory(leases);
+  const tempStaging = join(layoutRoot, ".tmp");
+  ensureDirectory(tempStaging);
   const record: LeaseRecord = {
     owner,
     pid: rt.pid,
@@ -365,7 +422,7 @@ export function createLease(layoutRoot: string, mode: PruneMode, candidate: stri
   };
   if (record.startIdentity === undefined) delete record.startIdentity;
   const path = join(leases, `${owner}.json`);
-  atomicJson(path, record, rt.token());
+  atomicJson(path, record, rt.token(), tempStaging);
   try {
     if (pruneLockActive(layoutRoot, dependencies)) {
       throw new Error("Rollback lease creation overlapped active pruning; retry protection before snapshot access");
@@ -490,7 +547,7 @@ function enumerateCandidates(layoutRoot: string, mode: PruneMode, skipped: strin
       skipped.push(relativePath);
       return;
     }
-    if (!isContained(layoutRoot, path) || !validCandidateRelative(mode, relativePath)) {
+    if (!isWithin(layoutRoot, path, false) || !validCandidateRelative(mode, relativePath)) {
       skipped.push(relativePath);
       return;
     }
@@ -510,7 +567,7 @@ function enumerateCandidates(layoutRoot: string, mode: PruneMode, skipped: strin
       }
     } else if (HASH.test(entry.name)) {
       add(path, entry.name);
-    } else if (!["blobs", ".leases", ".trash", ".prune-lock", ".last-prune.json", "locks"].includes(entry.name)) {
+    } else if (!["blobs", ".leases", ".trash", ".tmp", ".prune-lock", ".prune-lock-reclaim", ".last-prune.json", "locks"].includes(entry.name)) {
       skipped.push(entry.name);
     }
   }
@@ -519,15 +576,24 @@ function enumerateCandidates(layoutRoot: string, mode: PruneMode, skipped: strin
 
 function activeLeases(layoutRoot: string, mode: PruneMode, dependencies: PruneDependencies): Set<string> {
   const leases = join(layoutRoot, ".leases");
-  if (!existsSync(leases)) return new Set();
+  if (!tryLstat(leases)) return new Set();
   ensureDirectory(leases);
   const rt = runtime(dependencies);
   const active = new Set<string>();
   for (const entry of readdirSync(leases, { withFileTypes: true })) {
-    if (!entry.isFile() || entry.isSymbolicLink() || !/^[0-9a-f]{32}\.json$/.test(entry.name)) {
-      throw new Error(`Malformed rollback lease entry: ${join(leases, entry.name)}`);
-    }
     const path = join(leases, entry.name);
+    // Belt-and-suspenders: ignore/sweep stale in-flight temp files created by older versions,
+    // while failing closed on symlinks, directories, or malformed lease records.
+    if (entry.isFile() && !entry.isSymbolicLink() && /^\.tmp-[0-9a-f]{32}/.test(entry.name)) {
+      const st = tryLstat(path);
+      if (st && rt.now() - st.mtimeMs > LOCK_GRACE_MS) {
+        try { unlinkSync(path); } catch {}
+      }
+      continue;
+    }
+    if (!entry.isFile() || entry.isSymbolicLink() || !/^[0-9a-f]{32}\.json$/.test(entry.name)) {
+      throw new Error(`Malformed rollback lease entry: ${path}`);
+    }
     let record: LeaseRecord;
     try {
       record = parseLease(readJson(path), mode);
@@ -547,10 +613,18 @@ function activeLeases(layoutRoot: string, mode: PruneMode, dependencies: PruneDe
   return active;
 }
 
-function acquireLock(layoutRoot: string, dependencies: PruneDependencies): { path: string; owner: string } | undefined {
+export interface ProcessLockHandle {
+  path: string;
+  owner: string;
+}
+
+export function acquireDirectoryLock(
+  lockPath: string,
+  dependencies: PruneDependencies = {},
+  label = "Rollback lock",
+): ProcessLockHandle | undefined {
   const rt = runtime(dependencies);
-  const lockPath = join(layoutRoot, ".prune-lock");
-  for (let attempt = 0; attempt < 2; attempt += 1) {
+  for (let attempt = 0; attempt < 3; attempt += 1) {
     const owner = rt.token();
     try {
       mkdirSync(lockPath, { mode: 0o700 });
@@ -565,30 +639,39 @@ function acquireLock(layoutRoot: string, dependencies: PruneDependencies): { pat
       }
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-      let stale: LockRecord;
-      try {
-        stale = parseLock(readJson(join(lockPath, "owner.json")));
-      } catch (readError) {
-        throw new Error(`Rollback prune lock is unreadable; refusing to prune: ${readError instanceof Error ? readError.message : String(readError)}`);
-      }
-      if (rt.liveness(stale.pid, stale.startIdentity) !== "dead") return undefined;
-      const stalePath = join(layoutRoot, `.stale-prune-lock-${rt.token()}`);
-      try {
-        renameSync(lockPath, stalePath);
-        rmSync(stalePath, { recursive: true, force: true });
-      } catch (reclaimError) {
-        if (attempt === 1) throw reclaimError;
-      }
+      if (inspectOrReclaimDirLock(lockPath, rt, label) === "active") return undefined;
     }
   }
   return undefined;
 }
 
-function releaseLock(lock: { path: string; owner: string }): void {
+export function releaseDirectoryLock(lock: ProcessLockHandle): void {
   try {
     const record = parseLock(readJson(join(lock.path, "owner.json")));
     if (record.owner === lock.owner) rmSync(lock.path, { recursive: true, force: true });
   } catch {}
+}
+
+function acquireLock(layoutRoot: string, dependencies: PruneDependencies): { path: string; owner: string } | undefined {
+  return acquireDirectoryLock(join(layoutRoot, ".prune-lock"), dependencies, "Rollback prune lock");
+}
+
+function releaseLock(lock: { path: string; owner: string }): void {
+  releaseDirectoryLock(lock);
+}
+
+function sweepStaleTempFiles(layoutRoot: string, now: number): void {
+  const tempDir = join(layoutRoot, ".tmp");
+  const stat = tryLstat(tempDir);
+  if (!stat || stat.isSymbolicLink() || !stat.isDirectory()) return;
+  for (const entry of readdirSync(tempDir, { withFileTypes: true })) {
+    if (!entry.isFile() || entry.isSymbolicLink()) continue;
+    const p = join(tempDir, entry.name);
+    const st = tryLstat(p);
+    if (st && now - st.mtimeMs > LOCK_GRACE_MS) {
+      try { unlinkSync(p); } catch {}
+    }
+  }
 }
 
 function inspectTrash(layoutRoot: string, mode: PruneMode, report: PruneReport): TrashCandidate[] {
@@ -636,6 +719,7 @@ export function pruneSnapshots(options: PruneOptions): PruneReport {
       return report;
     }
     try {
+      sweepStaleTempFiles(layoutRoot, rt.now());
       const leased = activeLeases(layoutRoot, options.mode, dependencies);
       const trashPlan = inspectTrash(layoutRoot, options.mode, report);
       if (options.currentCandidate) {
@@ -679,7 +763,7 @@ export function pruneSnapshots(options: PruneOptions): PruneReport {
       for (const item of trashPlan) {
         try {
           const stat = lstatSync(item.path);
-          if (!stat.isDirectory() || stat.isSymbolicLink() || !isContained(layoutRoot, item.path)) throw new Error("quarantine path changed or became unsafe");
+          if (!stat.isDirectory() || stat.isSymbolicLink() || !isWithin(layoutRoot, item.path, false)) throw new Error("quarantine path changed or became unsafe");
           rmSync(item.path, { recursive: true, force: true });
           report.removed.push(item.relativePath);
           report.bytesRemoved += item.bytes;
@@ -703,7 +787,7 @@ export function pruneSnapshots(options: PruneOptions): PruneReport {
         }
         try {
           const stat = lstatSync(candidate.path);
-          if (!stat.isDirectory() || stat.isSymbolicLink() || !isContained(layoutRoot, candidate.path)) throw new Error("candidate path changed or became unsafe");
+          if (!stat.isDirectory() || stat.isSymbolicLink() || !isWithin(layoutRoot, candidate.path, false)) throw new Error("candidate path changed or became unsafe");
           const activity = readActivity(candidate.path);
           if (!sameActivity(activity, candidate.activity)) {
             report.protected.push(relativePath);

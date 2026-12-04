@@ -45,11 +45,12 @@ export default function probe(pi: any) {
 		blobRoot: process.env.PI_ROLLBACK_TEST_BLOBS,
 		pruneSettingsPath: process.env.PI_ROLLBACK_TEST_SETTINGS,
 		pruneEnv: { PI_ROLLBACK_PRUNE: "0" },
+		overlayBash: process.env.PI_ROLLBACK_TEST_OVERLAY === "1",
 	});
 }
 `;
 
-async function loadRollback(t, { deepTracking = false, work: customWork } = {}) {
+async function loadRollback(t, { deepTracking = false, overlayBash = false, work: customWork } = {}) {
 	const work = customWork ?? await mkdtemp(join(tmpdir(), "pi-rb-work-"));
 	const layout = await mkdtemp(join(tmpdir(), "pi-rb-layout-"));
 	const blobs = await mkdtemp(join(tmpdir(), "pi-rb-blobs-"));
@@ -62,12 +63,14 @@ async function loadRollback(t, { deepTracking = false, work: customWork } = {}) 
 		blobs: process.env.PI_ROLLBACK_TEST_BLOBS,
 		settings: process.env.PI_ROLLBACK_TEST_SETTINGS,
 		deep: process.env.PI_ROLLBACK_DEEP_TRACKING,
+		overlay: process.env.PI_ROLLBACK_TEST_OVERLAY,
 	};
 	process.env.PI_CODING_AGENT_DIR = agentDir;
 	process.env.PI_ROLLBACK_TEST_LAYOUT = layout;
 	process.env.PI_ROLLBACK_TEST_BLOBS = blobs;
 	process.env.PI_ROLLBACK_TEST_SETTINGS = join(agentDir, "settings.json");
 	process.env.PI_ROLLBACK_DEEP_TRACKING = deepTracking ? "1" : "0";
+	process.env.PI_ROLLBACK_TEST_OVERLAY = overlayBash ? "1" : "0";
 	t.after(async () => {
 		for (const [key, value] of [
 			["PI_CODING_AGENT_DIR", previous.agentDir],
@@ -75,6 +78,7 @@ async function loadRollback(t, { deepTracking = false, work: customWork } = {}) 
 			["PI_ROLLBACK_TEST_BLOBS", previous.blobs],
 			["PI_ROLLBACK_TEST_SETTINGS", previous.settings],
 			["PI_ROLLBACK_DEEP_TRACKING", previous.deep],
+			["PI_ROLLBACK_TEST_OVERLAY", previous.overlay],
 		]) {
 			if (value === undefined) delete process.env[key];
 			else process.env[key] = value;
@@ -617,7 +621,7 @@ test("OverlayFS bash tool captures opaque mutations in unwhitelisted $HOME subtr
 	const prevBashEnv = process.env.BASH_ENV;
 	delete process.env.BASH_ENV;
 	t.after(() => { if (prevBashEnv !== undefined) process.env.BASH_ENV = prevBashEnv; });
-	const h = await loadRollback(t, { deepTracking: false, work: messy });
+	const h = await loadRollback(t, { deepTracking: false, overlayBash: true, work: messy });
 	if (!h.extension.tools.has("bash")) {
 		t.skip("unprivileged OverlayFS not supported on this host");
 		return;
@@ -639,4 +643,44 @@ test("OverlayFS bash tool captures opaque mutations in unwhitelisted $HOME subtr
 	assert.equal(await readFile(origFile, "utf8"), '{"v":1}\n');
 	assert.equal(existsSync(join(messy, "gen.txt")), false);
 	assert.equal(await readFile(join(subDir, "item.txt"), "utf8"), "cached\n");
+});
+
+
+test("sandbox redo checks workspace guard and restores pre-redo state when cancelled", async (t) => {
+	const harness = await loadRollback(t, { deepTracking: false, overlayBash: false });
+	const { work } = harness;
+	const target = join(work, "app.txt");
+	await writeFile(target, "v1\n");
+
+	const prevMode = process.env.HCOM_WORKER_SANDBOX;
+	process.env.HCOM_WORKER_SANDBOX = "workspace";
+	t.after(() => {
+		if (prevMode === undefined) delete process.env.HCOM_WORKER_SANDBOX;
+		else process.env.HCOM_WORKER_SANDBOX = prevMode;
+	});
+
+	const sb = await loadRollback(t, { work });
+	await sb.beginTurn(0);
+	await sb.runTool("checkpoint", { label: "sb-base" });
+	await sb.emit("turn_end", { turnIndex: 0 });
+	await sb.beginTurn(1);
+	await writeFile(target, "v2\n");
+	await sb.emit("turn_end", { turnIndex: 1 });
+
+	await sb.runCommand("rollback", "sb-base");
+	assert.equal(await readFile(target, "utf8"), "v1\n");
+
+	// Cancelling redo must restore `v1\n` instead of leaving `v2\n` behind.
+	const cancelCtx = sb.ctxFor();
+	cancelCtx.navigateTree = async (entryId) => {
+		sb.navigations.push({ entryId });
+		return { cancelled: true };
+	};
+	await sb.extension.commands.get("redo").handler("", cancelCtx);
+	assert.equal(await readFile(target, "utf8"), "v1\n");
+	assert.match(sb.notifications.at(-1)?.message ?? "", /Redo cancelled/);
+
+	// Succeeds cleanly when not cancelled and workspace unchanged.
+	await sb.runCommand("redo", "");
+	assert.equal(await readFile(target, "utf8"), "v2\n");
 });

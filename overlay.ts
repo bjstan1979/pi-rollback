@@ -24,38 +24,49 @@
  *   unsupported so `pi-rollback` falls back to its whitelist + blob path.
  */
 import { spawn, spawnSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
 import {
   chmodSync,
-  closeSync,
   existsSync,
-  fchmodSync,
-  fsyncSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
-  openSync,
   readdirSync,
   readFileSync,
   readlinkSync,
   realpathSync,
-  renameSync,
   rmSync,
   statSync,
   symlinkSync,
   writeFileSync,
+  type Stats,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import {
-  BLOB_ROOT,
   captureFileState,
+  defaultBlobRoot,
   type FileState,
-  isNonWorkspacePath,
+  isUnsafeRootContainer,
   isWithin,
   restoreFileState,
   sameFileState,
+  storeBlob,
+  writeAtomicFile,
 } from "./journal.js";
+
+const SAFE_SUDO_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+function safeSudoEnv(): NodeJS.ProcessEnv {
+  return {
+    PATH: SAFE_SUDO_PATH,
+    ...(process.env.HOME !== undefined ? { HOME: process.env.HOME } : {}),
+    ...(process.env.USER !== undefined ? { USER: process.env.USER } : {}),
+    ...(process.env.LOGNAME !== undefined ? { LOGNAME: process.env.LOGNAME } : {}),
+    ...(process.env.LANG !== undefined ? { LANG: process.env.LANG } : {}),
+    ...(process.env.LC_ALL !== undefined ? { LC_ALL: process.env.LC_ALL } : {}),
+  };
+}
 
 export interface OverlayFileChange {
   path: string;
@@ -73,6 +84,7 @@ export interface OverlayExecOptions {
   env?: NodeJS.ProcessEnv;
   shellPath?: string;
   backend?: OverlayBackendPreference;
+  sshConfigSourceDir?: string;
 }
 
 export type SshConfigBindStatus =
@@ -147,32 +159,52 @@ function makeRemovable(dir: string): void {
   } catch {}
 }
 
-function isSafeOverlayTempDir(baseDir: string): boolean {
+function safeLstat(path: string): ReturnType<typeof lstatSync> | undefined {
   try {
-    const resolved = resolve(baseDir);
-    const parent = dirname(resolved);
-    const canonicalTmp = existsSync(tmpdir()) ? realpathSync(tmpdir()) : resolve(tmpdir());
-    const canonicalParent = existsSync(parent) ? realpathSync(parent) : parent;
-    return canonicalParent === canonicalTmp && basename(resolved).startsWith("pi-rb-ovl-");
+    return lstatSync(path);
   } catch {
-    return false;
+    return undefined;
   }
 }
 
+function getSafeOverlayTempDir(baseDir: string): string | undefined {
+  try {
+    const resolved = resolve(baseDir);
+    const lst = safeLstat(resolved);
+    if (!lst || lst.isSymbolicLink()) return undefined;
+    const parent = dirname(resolved);
+    const canonicalTmp = existsSync(tmpdir()) ? realpathSync(tmpdir()) : resolve(tmpdir());
+    const canonicalParent = existsSync(parent) ? realpathSync(parent) : parent;
+    if (canonicalParent === canonicalTmp && basename(resolved).startsWith("pi-rb-ovl-")) {
+      return resolved;
+    }
+  } catch {}
+  return undefined;
+}
+
 export function cleanupOverlayDir(baseDir: string, allowSudoFallback = false): void {
+  const safeBase = getSafeOverlayTempDir(baseDir) ?? resolve(baseDir);
+  if (safeLstat(safeBase)?.isSymbolicLink()) return;
   try {
-    makeRemovable(join(baseDir, "work"));
-    makeRemovable(join(baseDir, "upper"));
-    makeRemovable(join(baseDir, "w"));
-    makeRemovable(join(baseDir, "u"));
+    makeRemovable(join(safeBase, "work"));
+    makeRemovable(join(safeBase, "upper"));
+    makeRemovable(join(safeBase, "w"));
+    makeRemovable(join(safeBase, "u"));
   } catch {}
   try {
-    rmSync(baseDir, { recursive: true, force: true });
+    rmSync(safeBase, { recursive: true, force: true });
   } catch {}
-  if (allowSudoFallback && existsSync(baseDir) && isSafeOverlayTempDir(baseDir)) {
-    try {
-      spawnSync("sudo", ["-n", "rm", "-rf", "--", baseDir], { timeout: 5_000, stdio: "ignore" });
-    } catch {}
+  if (allowSudoFallback) {
+    const verified = getSafeOverlayTempDir(safeBase);
+    if (verified) {
+      try {
+        spawnSync("sudo", ["-n", "rm", "-rf", "--", verified], {
+          timeout: 5_000,
+          stdio: "ignore",
+          env: safeSudoEnv(),
+        });
+      } catch {}
+    }
   }
 }
 
@@ -203,6 +235,7 @@ function probeHostMntns(host: { uid: number; gid: number }): OverlayProbeResult 
     writeFileSync(join(lower, "a"), "ok\n");
     const opts = `lowerdir=${lower},upperdir=${upper},workdir=${work}`;
     const probeScript = [
+      `PATH=${SAFE_SUDO_PATH}; export PATH`,
       'mount -t overlay overlay -o "$1" "$2" || exit 121',
       'cd -P "$2" || exit 121',
       ': > "$3"',
@@ -237,7 +270,12 @@ function probeHostMntns(host: { uid: number; gid: number }): OverlayProbeResult 
     ];
     const cmd = needsSudo ? "sudo" : "unshare";
     const args = needsSudo ? ["-n", "unshare", ...unshareArgs] : unshareArgs;
-    const res = spawnSync(cmd, args, { timeout: 5_000, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+    const res = spawnSync(cmd, args, {
+      timeout: 5_000,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+      ...(needsSudo ? { env: safeSudoEnv() } : {}),
+    });
     const stderr = (res.stderr ?? "").trim();
     if (res.error) {
       return { supported: false, reason: "probe-error", detail: res.error.message };
@@ -469,11 +507,12 @@ export function canUseOverlayForCwd(cwd: string, tempParent: string = tmpdir()):
     return false;
   }
   if (dirname(canonical) === canonical) return false;
-  if (isNonWorkspacePath(canonical)) return false;
-  // OverlayFS forbids commas/colons in unescaped lowerdir mount options; fall back cleanly if present.
+  if (isUnsafeRootContainer(canonical)) return false;
+  // OverlayFS forbids commas/colons in unescaped lowerdir/upperdir/workdir mount options; fall back cleanly if present.
   if (canonical.includes(",") || canonical.includes(":")) return false;
-  // upperdir/workdir live in tempParent and must never sit inside lowerdir.
+  // upperdir/workdir live in tempParent and must never sit inside lowerdir or contain commas/colons.
   const canonicalTmp = existsSync(tempParent) ? realpathSync(tempParent) : resolve(tempParent);
+  if (canonicalTmp.includes(",") || canonicalTmp.includes(":")) return false;
   if (isWithin(canonical, canonicalTmp)) return false;
   return true;
 }
@@ -600,17 +639,50 @@ export function prepareSshConfigDropins(
   }
 }
 
+// Shared post-exit scanner for both overlay bootstraps: walks upper directories
+// (including opaque dirs) while refusing any symlinked directory component under
+// $origBind ($3), so replacing a symlinked dir in upper never enumerates outside files.
+// Requires $2=lower, $3=origBind, $4=upper, $5=deletedList.
+const SCAN_DELETED_SCRIPT = `
+if [ ! -L "$5" ]; then
+  : > "$5" 2>/dev/null || true
+  find "$4" -type d -print0 2>/dev/null | while IFS= read -r -d '' udir; do
+    rel="\${udir#"$4"}"
+    rel="\${rel#/}"
+    if [ -n "$rel" ]; then
+      orig_dir="$3/$rel"
+      merged_dir="$2/$rel"
+    else
+      orig_dir="$3"
+      merged_dir="$2"
+    fi
+    _p="$3"; _safe=1; _rem="$rel"
+    while [ -n "$_rem" ]; do
+      _seg="\${_rem%%/*}"
+      if [ "$_seg" = "$_rem" ]; then _rem=""; else _rem="\${_rem#*/}"; fi
+      [ -n "$_seg" ] || continue
+      _p="$_p/$_seg"
+      if [ -L "$_p" ] || [ ! -d "$_p" ]; then _safe=0; break; fi
+    done
+    [ "$_safe" = 1 ] || continue
+    [ -d "$orig_dir" ] && [ ! -L "$orig_dir" ] || continue
+    for entry in "$orig_dir"/* "$orig_dir"/.[!.]* "$orig_dir"/..?*; do
+      [ -e "$entry" ] || [ -L "$entry" ] || continue
+      name="\${entry##*/}"
+      if [ ! -e "$merged_dir/$name" ] && [ ! -L "$merged_dir/$name" ]; then
+        if [ -n "$rel" ]; then
+          printf '%s/%s\\0' "$rel" "$name" >> "$5"
+        else
+          printf '%s\\0' "$name" >> "$5"
+        fi
+      fi
+    done
+  done
+fi
+`;
+
 // Bootstrap script executed inside outer `unshare -rm` (userns#1 uid 0 owning mntns#1).
 // Args: $1=mountOpts $2=lower $3=origBind $4=upper $5=deletedList $6=mountedMarker $7=shellPath $8=command $9=hostUid ${10}=hostGid ${11}=sshStagedDir ${12}=sshDiagFile
-// 1. Bind-mounts untouched lowerdir at $origBind.
-// 2. Mounts OverlayFS directly over $lower so pwd and absolute paths under cwd stay identical.
-// 3. Enters an inner user namespace (`unshare --user --map-user=$9 --map-group=${10}`, WITHOUT `-m`)
-//    that inherits mntns#1 with identity mapping back to the real host uid/gid and zero root caps.
-//    Touches $mountedMarker right inside the inner namespace before `exec`ing the user's shell,
-//    so caller only marks `mounted=true` once both namespaces and the overlay are active.
-// 4. After the inner command exits, outer userns#1 (still holding mntns#1) scans directories in
-//    $upper (including opaque dirs from `rm -rf d && mkdir d`) and records vanished entries into
-//    $deletedList (NUL-delimited).
 const OVERLAY_BOOTSTRAP = `
 mount --bind "$2" "$3" || exit 125
 mount -t overlay overlay -o "$1" "$2" || exit 125
@@ -620,95 +692,86 @@ if [ -n "\${11}" ] && [ -d /etc/ssh/ssh_config.d ]; then
   if ssh_err=$(mount --bind "\${11}" /etc/ssh/ssh_config.d 2>&1); then
     if ! ssh_ro_err=$(mount -o remount,ro,bind /etc/ssh/ssh_config.d 2>&1); then
       printf 'remount-ro-failed:%s\n' "$ssh_ro_err" > "\${12}"
+      umount /etc/ssh/ssh_config.d 2>/dev/null || umount -l /etc/ssh/ssh_config.d 2>/dev/null || true
+      exit 125
     fi
   else
     printf 'bind-failed:%s\n' "$ssh_err" > "\${12}"
+    exit 125
   fi
 fi
 unshare --user --map-user="$9" --map-group="\${10}" -- sh -c ': > "$1" || exit 125; exec "$2" -c "$3"' _ "$6" "$7" "$8"
 ec=$?
-find "$4" -type d -print0 2>/dev/null | while IFS= read -r -d '' udir; do
-  rel="\${udir#"$4"}"
-  rel="\${rel#/}"
-  if [ -n "$rel" ]; then
-    orig_dir="$3/$rel"
-    merged_dir="$2/$rel"
-  else
-    orig_dir="$3"
-    merged_dir="$2"
-  fi
-  [ -d "$orig_dir" ] || continue
-  for entry in "$orig_dir"/* "$orig_dir"/.[!.]* "$orig_dir"/..?*; do
-    [ -e "$entry" ] || [ -L "$entry" ] || continue
-    name="\${entry##*/}"
-    if [ ! -e "$merged_dir/$name" ] && [ ! -L "$merged_dir/$name" ]; then
-      if [ -n "$rel" ]; then
-        printf '%s/%s\\0' "$rel" "$name" >> "$5"
-      else
-        printf '%s\\0' "$name" >> "$5"
-      fi
-    fi
-  done
-done
+${SCAN_DELETED_SCRIPT}
 exit "$ec"
 `;
 
 // Bootstrap script executed inside `sudo -n unshare -m --propagation slave` (host init_user_ns,
-// mount-only namespace). No user namespace is created, so root-owned files (uid 0), setuid binaries
-// such as `sudo`, `/etc/ssh/ssh_config.d`, and supplementary groups work 100% natively.
+// mount-only namespace). Seals baseDir & ctlDir as root:hostGid (0750) before execution, loads
+// targetEnv over an inherited FD via `env -i` so no secrets touch /proc/<pid>/cmdline, and
+// verifies non-symlink control paths while scanning deleted entries.
 // Args: $1=mountOpts $2=lower $3=origBind $4=upper $5=deletedList $6=mountedMarker $7=shellPath
-//       $8=command $9=hostUid ${10}=hostGid ${11}=envFile ${12}=workDir ${13}=pgidFile
+//       $8=command $9=hostUid ${10}=hostGid ${11}=envFile ${12}=workDir ${13}=pgidFile ${14}=baseDir ${15}=ctlDir
 const HOST_MNTNS_BOOTSTRAP = `
+PATH="${SAFE_SUDO_PATH}"
+export PATH
+umask 077
+if [ -L "\${14}" ] || [ ! -d "\${14}" ]; then exit 125; fi
+chown 0:"\${10}" "\${14}" 2>/dev/null || chown 0:0 "\${14}" || exit 125
+chmod 0750 "\${14}" || exit 125
+mkdir -m 0750 "\${15}" || exit 125
+chown 0:"\${10}" "\${15}" 2>/dev/null || true
 if read -r _stat < /proc/$$/stat 2>/dev/null; then
   read -r _ _ _pgrp _ <<< "\${_stat#*) }"
+  : > "\${13}" || exit 125
+  chown 0:"\${10}" "\${13}" 2>/dev/null || true
+  chmod 0640 "\${13}" || exit 125
   printf '%s\n' "$_pgrp" > "\${13}" 2>/dev/null || true
 fi
 mount --bind "$2" "$3" || exit 125
 mount -t overlay overlay -o "$1" "$2" || exit 125
 cd -P "$2" || exit 125
-env_args=()
-if [ -f "\${11}" ]; then
-  while IFS= read -r -d '' _kv; do
-    env_args+=("$_kv")
-  done < "\${11}"
+if [ -f "\${11}" ] && [ ! -L "\${11}" ]; then
+  exec 3<"\${11}"
   rm -f "\${11}" 2>/dev/null || true
-fi
-env_bin=$(command -v env || printf '/usr/bin/env')
-if [ "$9" = "0" ] && [ "\${10}" = "0" ]; then
-  "$env_bin" -i "\${env_args[@]}" /bin/sh -c ': > "$1" || exit 125; exec "$2" -c "$3"' _ "$6" "$7" "$8"
 else
-  setpriv --reuid="$9" --regid="\${10}" --init-groups -- "$env_bin" -i "\${env_args[@]}" /bin/sh -c ': > "$1" || exit 125; exec "$2" -c "$3"' _ "$6" "$7" "$8"
+  rm -f "\${11}" 2>/dev/null || true
+  exec 3</dev/null
+fi
+: > "$6" || exit 125
+chown 0:"\${10}" "$6" 2>/dev/null || true
+chmod 0640 "$6" || exit 125
+env_bin=$(command -v env || printf '/usr/bin/env')
+bash_bin=$(command -v bash || printf '/bin/bash')
+inner_loader='
+  while IFS= read -r -d "" _kv; do
+    _k="\${_kv%%=*}"
+    _v="\${_kv#*=}"
+    case "$_k" in
+      ""|*[!A-Za-z0-9_]*|[0-9]*) ;;
+      *)
+        printf -v "$_k" "%s" "$_v" 2>/dev/null && export "$_k" 2>/dev/null || true
+        ;;
+    esac
+  done <&3
+  exec 3<&-
+  exec "$1" -c "$2"
+'
+if [ "$9" = "0" ] && [ "\${10}" = "0" ]; then
+  "$env_bin" -i "$bash_bin" -c "$inner_loader" _ "$7" "$8" <&3
+else
+  setpriv --reuid="$9" --regid="\${10}" --init-groups -- "$env_bin" -i "$bash_bin" -c "$inner_loader" _ "$7" "$8" <&3
 fi
 ec=$?
-find "$4" -type d -print0 2>/dev/null | while IFS= read -r -d '' udir; do
-  rel="\${udir#"$4"}"
-  rel="\${rel#/}"
-  if [ -n "$rel" ]; then
-    orig_dir="$3/$rel"
-    merged_dir="$2/$rel"
-  else
-    orig_dir="$3"
-    merged_dir="$2"
-  fi
-  [ -d "$orig_dir" ] || continue
-  for entry in "$orig_dir"/* "$orig_dir"/.[!.]* "$orig_dir"/..?*; do
-    [ -e "$entry" ] || [ -L "$entry" ] || continue
-    name="\${entry##*/}"
-    if [ ! -e "$merged_dir/$name" ] && [ ! -L "$merged_dir/$name" ]; then
-      if [ -n "$rel" ]; then
-        printf '%s/%s\\0' "$rel" "$name" >> "$5"
-      else
-        printf '%s\\0' "$name" >> "$5"
-      fi
-    fi
-  done
-done
+exec 3<&-
+${SCAN_DELETED_SCRIPT}
+chmod 0640 "$5" 2>/dev/null || true
+chown 0:"\${10}" "$5" 2>/dev/null || true
 cd / 2>/dev/null || true
 umount "$2" 2>/dev/null || umount -l "$2" 2>/dev/null || true
 umount "$3" 2>/dev/null || umount -l "$3" 2>/dev/null || true
-rm -rf "\${12}" "\${13}" 2>/dev/null || true
+rm -rf "\${12}" 2>/dev/null || true
 if [ "$9" != "0" ] || [ "\${10}" != "0" ]; then
-  chown -h "$9:\${10}" "$5" 2>/dev/null || true
   chown -hR "$9:\${10}" "$4" 2>/dev/null || true
 fi
 exit "$ec"
@@ -717,19 +780,89 @@ exit "$ec"
 function writeEnvNulFile(envFile: string, env: NodeJS.ProcessEnv): void {
   const entries: string[] = [];
   for (const [k, v] of Object.entries(env)) {
-    if (v === undefined || !k || k.includes("=") || k.includes("\0") || v.includes("\0")) continue;
+    if (v === undefined || !ENV_KEY_RE.test(k) || k.includes("\0") || v.includes("\0")) continue;
     entries.push(`${k}=${v}`);
   }
   writeFileSync(envFile, entries.length > 0 ? `${entries.join("\0")}\0` : "", { mode: 0o600 });
 }
 
-function readRecordedPgid(pgidFile: string): number | undefined {
-  if (!existsSync(pgidFile)) return undefined;
+interface ProcStatEntry {
+  pid: number;
+  ppid: number;
+  pgrp: number;
+  session: number;
+}
+
+function parseProcStat(pid: number): ProcStatEntry | undefined {
+  try {
+    const raw = readFileSync(`/proc/${pid}/stat`, "utf8");
+    const rparen = raw.lastIndexOf(")");
+    if (rparen === -1) return undefined;
+    const fields = raw.slice(rparen + 2).trim().split(/\s+/);
+    // After ") ": state ppid pgrp session ...
+    const ppid = Number(fields[1]);
+    const pgrp = Number(fields[2]);
+    const session = Number(fields[3]);
+    if (!Number.isSafeInteger(ppid) || !Number.isSafeInteger(pgrp) || !Number.isSafeInteger(session)) return undefined;
+    return { pid, ppid, pgrp, session };
+  } catch {
+    return undefined;
+  }
+}
+
+function isDescendantPgid(candidatePgid: number, ancestorPid: number): boolean {
+  if (candidatePgid === ancestorPid) return true;
+  if (process.platform !== "linux") return false;
+  let entries: string[];
+  try {
+    entries = readdirSync("/proc");
+  } catch {
+    return false;
+  }
+  const procs = new Map<number, ProcStatEntry>();
+  for (const name of entries) {
+    if (!/^\d+$/.test(name)) continue;
+    const pid = Number(name);
+    const parsed = parseProcStat(pid);
+    if (parsed) procs.set(pid, parsed);
+  }
+  const rootStat = procs.get(ancestorPid);
+  for (const proc of procs.values()) {
+    if (proc.pgrp !== candidatePgid) continue;
+    if (rootStat && proc.session === rootStat.session) return true;
+    let cur: number | undefined = proc.pid;
+    const visited = new Set<number>();
+    while (cur && cur > 1 && !visited.has(cur)) {
+      if (cur === ancestorPid) return true;
+      visited.add(cur);
+      cur = procs.get(cur)?.ppid;
+    }
+  }
+  return false;
+}
+
+function isTrustedControlPath(path: string, expectRootOwned: boolean): boolean {
+  const st = safeLstat(path);
+  if (!st || st.isSymbolicLink() || !st.isFile()) return false;
+  if (expectRootOwned && st.uid !== 0) return false;
+  return true;
+}
+
+function isTrustedControlDir(path: string, expectRootOwned: boolean): boolean {
+  const st = safeLstat(path);
+  if (!st || st.isSymbolicLink() || !st.isDirectory()) return false;
+  if (expectRootOwned && st.uid !== 0) return false;
+  return true;
+}
+
+function readRecordedPgid(pgidFile: string, expectRootOwned: boolean, ancestorPid: number): number | undefined {
+  if (!isTrustedControlPath(pgidFile, expectRootOwned)) return undefined;
   try {
     const raw = readFileSync(pgidFile, "utf8").trim();
     if (!/^\d+$/.test(raw)) return undefined;
     const n = Number(raw);
-    return Number.isSafeInteger(n) && n > 1 ? n : undefined;
+    if (!Number.isSafeInteger(n) || n <= 1) return undefined;
+    return isDescendantPgid(n, ancestorPid) ? n : undefined;
   } catch {
     return undefined;
   }
@@ -751,6 +884,36 @@ export async function execInOverlay(
   const resolvedBackend: OverlayBackend = preference === "auto"
     ? (probeOverlaySupport(false, "auto").backend ?? "userns")
     : preference;
+
+  const res = await execWithBackend(command, lower, host, resolvedBackend, options);
+  // If auto-mode cached host-mntns earlier (e.g. cached sudo ticket) and sudo later
+  // expired before mounting, re-probe and fall back cleanly to userns rather than
+  // dropping all the way to unisolated localOps.exec.
+  if (
+    preference === "auto"
+    && resolvedBackend === "host-mntns"
+    && !res.mounted
+    && !res.aborted
+    && !res.timedOut
+  ) {
+    cachedProbeResults.delete("auto");
+    cachedProbeResults.delete("host-mntns");
+    res.cleanup();
+    if (probeOverlaySupport(true, "userns").supported) {
+      cachedProbeResults.set("auto", { supported: true, backend: "userns", reason: "ok" });
+      return execWithBackend(command, lower, host, "userns", options);
+    }
+  }
+  return res;
+}
+
+async function execWithBackend(
+  command: string,
+  lower: string,
+  host: { uid: number; gid: number },
+  resolvedBackend: OverlayBackend,
+  options: OverlayExecOptions,
+): Promise<OverlayExecResult> {
   const useHostMntns = resolvedBackend === "host-mntns";
   const needsSudo = useHostMntns && host.uid !== 0;
 
@@ -758,15 +921,31 @@ export async function execInOverlay(
   const upperDir = join(baseDir, "upper");
   const workDir = join(baseDir, "work");
   const origDir = join(baseDir, "orig");
-  const deletedList = join(baseDir, "deleted.nul");
-  const mountedMarker = join(baseDir, "mounted");
+  const ctlDir = useHostMntns ? join(baseDir, "ctl") : baseDir;
+  const deletedList = join(ctlDir, "deleted.nul");
+  const mountedMarker = join(ctlDir, "mounted");
   const envFile = join(baseDir, "env.nul");
-  const pgidFile = join(baseDir, "pgid");
+  const pgidFile = join(ctlDir, "pgid");
   const sshConfigDir = join(baseDir, "ssh_config.d");
   const sshDiagFile = join(baseDir, "ssh-bind.diag");
   const sshPrep: SshConfigPrepResult | undefined = useHostMntns
     ? undefined
-    : prepareSshConfigDropins("/etc/ssh/ssh_config.d", sshConfigDir);
+    : prepareSshConfigDropins(options.sshConfigSourceDir ?? "/etc/ssh/ssh_config.d", sshConfigDir);
+  if (!useHostMntns && sshPrep?.status === "rejected") {
+    return {
+      exitCode: 125,
+      backend: resolvedBackend,
+      mounted: false,
+      aborted: false,
+      timedOut: false,
+      baseDir,
+      upperDir,
+      deletedRelPaths: [],
+      sshConfigStatus: "rejected",
+      sshConfigDetail: sshPrep.reason,
+      cleanup: () => cleanupOverlayDir(baseDir, false),
+    };
+  }
   const sshBindArg = sshPrep?.status === "staged" ? sshConfigDir : "";
   mkdirSync(upperDir, { recursive: true });
   mkdirSync(workDir, { recursive: true });
@@ -813,6 +992,8 @@ export async function execInOverlay(
       envFile,
       workDir,
       pgidFile,
+      baseDir,
+      ctlDir,
     ]
     : [
       "-rm",
@@ -839,7 +1020,7 @@ export async function execInOverlay(
     exitCode = await new Promise<number | null>((resolvePromise, rejectPromise) => {
       const child = spawn(spawnCmd, spawnArgs, {
         cwd: lower,
-        env: targetEnv,
+        env: needsSudo ? safeSudoEnv() : targetEnv,
         detached: true,
         stdio: ["ignore", "pipe", "pipe"],
       });
@@ -847,15 +1028,18 @@ export async function execInOverlay(
       const sendGroupSignal = (sig: "SIGTERM" | "SIGKILL") => {
         if (child.pid === undefined) return;
         const pgids = new Set<number>([child.pid]);
-        if (useHostMntns) {
-          const innerPgid = readRecordedPgid(pgidFile);
+        if (useHostMntns && isTrustedControlDir(baseDir, needsSudo) && isTrustedControlDir(ctlDir, needsSudo)) {
+          const innerPgid = readRecordedPgid(pgidFile, needsSudo, child.pid);
           if (innerPgid !== undefined) pgids.add(innerPgid);
         }
         if (needsSudo) {
           const sigArg = sig === "SIGTERM" ? "-TERM" : "-KILL";
           const targets = [...pgids].map((p) => `-${p}`);
           try {
-            const killer = spawn("sudo", ["-n", "kill", sigArg, "--", ...targets], { stdio: "ignore" });
+            const killer = spawn("sudo", ["-n", "kill", sigArg, "--", ...targets], {
+              stdio: "ignore",
+              env: safeSudoEnv(),
+            });
             killer.on("error", () => {});
             killer.unref();
           } catch {}
@@ -922,12 +1106,15 @@ export async function execInOverlay(
     throw error;
   }
 
+  const ctlTrusted = !useHostMntns || (isTrustedControlDir(baseDir, needsSudo) && isTrustedControlDir(ctlDir, needsSudo));
   let deletedRelPaths: string[] = [];
-  if (existsSync(deletedList)) {
-    try {
-      const raw = readFileSync(deletedList, "utf8");
-      deletedRelPaths = raw.split("\0").filter(Boolean);
-    } catch {}
+  if (ctlTrusted && (!useHostMntns || isTrustedControlPath(deletedList, needsSudo))) {
+    if (existsSync(deletedList)) {
+      try {
+        const raw = readFileSync(deletedList, "utf8");
+        deletedRelPaths = raw.split("\0").filter(Boolean);
+      } catch {}
+    }
   }
 
   let sshConfigStatus: SshConfigBindStatus;
@@ -936,9 +1123,6 @@ export async function execInOverlay(
     sshConfigStatus = "not-needed";
   } else if (sshPrep?.status === "skipped-empty") {
     sshConfigStatus = "skipped-empty";
-  } else if (sshPrep?.status === "rejected") {
-    sshConfigStatus = "rejected";
-    sshConfigDetail = sshPrep.reason;
   } else if (existsSync(sshDiagFile)) {
     const diag = readFileSync(sshDiagFile, "utf8").trim();
     if (diag.startsWith("remount-ro-failed:")) {
@@ -952,10 +1136,11 @@ export async function execInOverlay(
     sshConfigStatus = "bound";
   }
 
+  const mounted = ctlTrusted && (useHostMntns ? isTrustedControlPath(mountedMarker, needsSudo) : existsSync(mountedMarker));
   return {
     exitCode,
     backend: resolvedBackend,
-    mounted: existsSync(mountedMarker),
+    mounted,
     aborted,
     timedOut,
     baseDir,
@@ -970,28 +1155,6 @@ export async function execInOverlay(
 function isRollbackStoreRel(relPath: string): boolean {
   const norm = relPath.replaceAll("\\", "/");
   return /(?:^|\/)\.pi\/(?:\.rollback-snapshots|agent\/rollback-snapshots)(?:\/|$)/.test(norm);
-}
-
-function writeAtomicDurable(destPath: string, content: Buffer, mode: number): void {
-  mkdirSync(dirname(destPath), { recursive: true });
-  const temp = join(dirname(destPath), `.${basename(destPath)}.pi-ovl-${process.pid}-${randomUUID()}`);
-  const fd = openSync(temp, "wx", mode);
-  try {
-    writeFileSync(fd, content);
-    try {
-      fchmodSync(fd, mode);
-    } catch {
-      chmodSync(temp, mode);
-    }
-    fsyncSync(fd);
-  } finally {
-    closeSync(fd);
-  }
-  try {
-    renameSync(temp, destPath);
-  } finally {
-    if (existsSync(temp)) rmSync(temp, { force: true });
-  }
 }
 
 /** Recursively collect every file and symlink inside `dir` before removing it, so deletions are rollback-able. */
@@ -1046,7 +1209,7 @@ export function commitOverlay(
   lowerDir: string,
   upperDir: string,
   deletedRelPaths: readonly string[],
-  blobRoot = BLOB_ROOT,
+  blobRoot = defaultBlobRoot(),
 ): { changes: OverlayFileChange[]; touchedPaths: string[] } {
   const canonicalLower = realpathSync(lowerDir);
   const changes = new Map<string, OverlayFileChange>();
@@ -1075,7 +1238,7 @@ export function commitOverlay(
   for (const rel of deletedRelPaths) {
     if (!rel || isRollbackStoreRel(rel)) continue;
     const lowerPath = resolve(canonicalLower, rel);
-    if (!isWithin(canonicalLower, lowerPath) || lowerPath === canonicalLower) continue;
+    if (!isWithin(canonicalLower, lowerPath, false)) continue;
     // If upperDir recreated this exact path as a non-whiteout, step 2 handles replacement.
     const upperPath = resolve(upperDir, rel);
     let upperExists = false;
@@ -1095,7 +1258,7 @@ export function commitOverlay(
       if (isRollbackStoreRel(rel)) continue;
       const upperPath = join(curUpper, name);
       const lowerPath = resolve(canonicalLower, rel);
-      if (!isWithin(canonicalLower, lowerPath) || lowerPath === canonicalLower) continue;
+      if (!isWithin(canonicalLower, lowerPath, false)) continue;
 
       const ust = lstatSync(upperPath);
 
@@ -1107,28 +1270,42 @@ export function commitOverlay(
       }
 
       if (ust.isDirectory()) {
-        let lst: ReturnType<typeof lstatSync> | undefined;
+        const dirMode = ust.mode & 0o777;
+        if ((dirMode & 0o700) !== 0o700) {
+          chmodSync(upperPath, dirMode | 0o700);
+        }
+        let lst: Stats | undefined;
         try { lst = lstatSync(lowerPath); } catch {}
         if (lst && !lst.isDirectory()) {
           // Regular file or symlink replaced by a directory.
           deleteLowerPath(lowerPath, blobRoot, changes);
+          lst = undefined;
         }
-        const dirMode = ust.mode & 0o777;
-        const created = !existsSync(lowerPath);
+        const created = !lst;
+        const origLowerMode = lst ? (lst.mode & 0o777) : undefined;
         if (created) {
           // Create with owner rwx so child entries can be committed, then apply final mode below.
           mkdirSync(lowerPath, { recursive: true, mode: dirMode | 0o700 });
+        } else if (origLowerMode !== undefined && (origLowerMode & 0o700) !== 0o700) {
+          chmodSync(lowerPath, origLowerMode | 0o700);
         }
-        walkUpper(upperPath, rel);
-        if (created && (dirMode & 0o700) !== 0o700) {
-          chmodSync(lowerPath, dirMode);
+        try {
+          walkUpper(upperPath, rel);
+        } finally {
+          if (created && (dirMode & 0o700) !== 0o700) {
+            chmodSync(lowerPath, dirMode);
+          } else if (!created && origLowerMode !== undefined && dirMode !== origLowerMode) {
+            chmodSync(lowerPath, dirMode);
+          } else if (!created && origLowerMode !== undefined && (origLowerMode & 0o700) !== 0o700) {
+            chmodSync(lowerPath, origLowerMode);
+          }
         }
         continue;
       }
 
       if (ust.isSymbolicLink()) {
         const target = readlinkSync(upperPath);
-        let lst: ReturnType<typeof lstatSync> | undefined;
+        let lst: Stats | undefined;
         try { lst = lstatSync(lowerPath); } catch {}
         let before: FileState;
         if (lst?.isDirectory()) {
@@ -1154,7 +1331,11 @@ export function commitOverlay(
       }
 
       if (ust.isFile()) {
-        let lst: ReturnType<typeof lstatSync> | undefined;
+        const fileMode = ust.mode & 0o777;
+        if ((fileMode & 0o400) === 0) {
+          chmodSync(upperPath, fileMode | 0o400);
+        }
+        let lst: Stats | undefined;
         try { lst = lstatSync(lowerPath); } catch {}
         let before: FileState;
         if (lst?.isDirectory()) {
@@ -1174,8 +1355,8 @@ export function commitOverlay(
           if (lst) rmSync(lowerPath, { force: true });
         }
         const content = readFileSync(upperPath);
-        writeAtomicDurable(lowerPath, content, ust.mode & 0o777);
-        const after = captureFileState(lowerPath, blobRoot);
+        writeAtomicFile(lowerPath, content, { mode: fileMode, tempPrefix: `.${basename(lowerPath)}.pi-ovl-` });
+        const after: FileState = { kind: "file", blob: storeBlob(content, blobRoot), mode: fileMode };
         touched.add(lowerPath);
         if (!sameFileState(before, after)) {
           changes.set(lowerPath, { path: lowerPath, before, after });

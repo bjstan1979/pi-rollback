@@ -15,10 +15,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   assertSafeLayoutRoot,
+  acquireDirectoryLock,
   createLease,
   parsePruneConfig,
   readPruneSettings,
   pruneSnapshots,
+  releaseDirectoryLock,
   releaseLease,
   type PruneConfig,
   type PruneDependencies,
@@ -378,4 +380,84 @@ test("malformed lease and lock metadata fail closed", () => {
   });
   assert.equal(existsSync(join(lockRoot, A)), true);
   assert.match(lockReport.errors.join("\n"), /lock is unreadable/);
+});
+
+
+test("createLease stages temps outside .leases and activeLeases survives leftover .tmp files", () => {
+  const layoutRoot = root();
+  candidate(layoutRoot, A, 0);
+  const now = 20 * DAY;
+  const dependencies = deps(() => now);
+  const handle = createLease(layoutRoot, "sandbox", A, dependencies);
+  try {
+    // Staging directory lives in layoutRoot/.tmp, never inside .leases/.
+    assert.equal(readdirSync(join(layoutRoot, ".leases")).every((n) => /^[0-9a-f]{32}\.json$/.test(n)), true);
+    assert.equal(existsSync(join(layoutRoot, ".tmp")), true);
+
+    // Even if a legacy/crashed .tmp-<32hex> regular file sits in .leases, prune proceeds and sweeps stale ones.
+    const staleTmp = join(layoutRoot, ".leases", `.tmp-${"b".repeat(32)}-999`);
+    writeFileSync(staleTmp, "{partial");
+    utimesSync(staleTmp, new Date(0), new Date(0));
+    const report = pruneSnapshots({ layoutRoot, mode: "sandbox", config: config({ retentionMs: 0 }), dependencies });
+    assert.deepEqual(report.errors, []);
+    assert.ok(report.protected.includes(A));
+    assert.equal(existsSync(staleTmp), false, "stale leftover .tmp file must be swept");
+  } finally {
+    releaseLease(handle);
+  }
+});
+
+test("empty .prune-lock recovers cleanly after grace window via injected now() and protects within window", () => {
+  const layoutRoot = root();
+  candidate(layoutRoot, A, 0);
+  const lock = join(layoutRoot, ".prune-lock");
+  mkdirSync(lock);
+  utimesSync(lock, new Date(1_000), new Date(1_000));
+
+  // Within 5s grace window (now=2000, mtime=1000): treated as active empty lock without throwing unreadable.
+  const activeReport = pruneSnapshots({
+    layoutRoot,
+    mode: "sandbox",
+    config: config({ retentionMs: 0 }),
+    dependencies: deps(() => 2_000),
+  });
+  assert.match(activeReport.errors.join("\n"), /another live process owns the prune lock/);
+  assert.equal(existsSync(join(layoutRoot, A)), true);
+
+  // Past 5s grace window (now=10000, mtime=1000): stale empty lock is atomically reclaimed and prune succeeds.
+  const reclaimedReport = pruneSnapshots({
+    layoutRoot,
+    mode: "sandbox",
+    config: config({ retentionMs: 0 }),
+    dependencies: deps(() => 10_000),
+  });
+  assert.deepEqual(reclaimedReport.removed, [A]);
+  assert.equal(existsSync(lock), false);
+});
+
+test("acquireDirectoryLock refuses overwriting a freshly replaced live lock", () => {
+  const layoutRoot = root();
+  const lockDir = join(layoutRoot, ".snapshot-lock");
+  const first = acquireDirectoryLock(lockDir, deps(() => 1_000));
+  assert.ok(first);
+  const second = acquireDirectoryLock(lockDir, deps(() => 1_000));
+  assert.equal(second, undefined, "live directory lock must block concurrent acquisition");
+  releaseDirectoryLock(first);
+  const third = acquireDirectoryLock(lockDir, deps(() => 1_000));
+  assert.ok(third);
+  releaseDirectoryLock(third);
+});
+
+test("assertSafeLayoutRoot rejects dangling symlinks at target and ancestor", () => {
+  const workspace = root();
+  const missingTarget = join(workspace, "does-not-exist");
+
+  // 1. Dangling symlink directly at layoutRoot (uncontained).
+  const directLink = join(workspace, "dangling-layout");
+  symlinkSync(missingTarget, directLink);
+  assert.throws(() => assertSafeLayoutRoot(directLink), /Unsafe symbolic-link rollback layout/);
+
+  // 2. Dangling symlink at ancestor .pi inside contained workspace.
+  symlinkSync(missingTarget, join(workspace, ".pi"));
+  assert.throws(() => assertSafeLayoutRoot(join(workspace, ".pi", ".rollback-snapshots"), workspace), /symbolic-link rollback layout ancestor/);
 });
