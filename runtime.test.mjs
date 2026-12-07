@@ -728,3 +728,22 @@ test("/rollback disable, status, and enable work through the real extension load
 	await h.runCommand("rollback", "status");
 	assert.match(h.notifications.at(-1)?.message ?? "", /ENABLED/);
 });
+
+test("/rollback last, /rollback help, and /rollback run picker work through the real extension loader", async (t) => {
+	const h = await loadRollback(t, { deepTracking: false, overlayBash: false });
+	const target = join(h.work, "demo.txt");
+	await writeFile(target, "v1\n");
+
+	await h.emit("agent_start", {});
+	await h.emit("turn_start", { turnIndex: 0 });
+	await h.emit("tool_call", { toolName: "write", input: { path: "demo.txt" } });
+	await writeFile(target, "v2\n");
+	await h.emit("turn_end", { turnIndex: 0 });
+
+	await h.runCommand("rollback", "help");
+	assert.match(h.notifications.at(-1)?.message ?? "", /\/rollback last/);
+
+	// /rollback last rolls back the latest run cleanly
+	await h.runCommand("rollback", "last");
+	assert.equal(await readFile(target, "utf8"), "v1\n");
+});

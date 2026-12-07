@@ -84,15 +84,53 @@ export function rollbackEnabledState(ctx: BranchContext): boolean {
   return true;
 }
 
-export type RollbackControlCommand = "disable" | "enable" | "status";
+export type RollbackControlCommand = "disable" | "enable" | "status" | "help";
 
-/** Match bare control subcommands (/rollback disable|off|enable|on|status); `label:<name>` bypasses this. */
+/** Match bare control subcommands (/rollback disable|off|enable|on|status|help); `label:<name>` bypasses this. */
 export function parseRollbackControlCommand(raw: string): RollbackControlCommand | undefined {
   const input = raw.trim().toLowerCase();
   if (input === "disable" || input === "off") return "disable";
   if (input === "enable" || input === "on") return "enable";
   if (input === "status") return "status";
+  if (input === "help" || input === "?") return "help";
   return undefined;
+}
+
+export type RollbackPickerFilter = "default" | "messages" | "checkpoints" | "steps";
+
+export interface RollbackPickerRequest {
+  filter: RollbackPickerFilter;
+  continuePrompt?: string;
+}
+
+/**
+ * Match interactive picker invocations:
+ * - bare `/rollback` (or `/rollback -- <prompt>`) -> default picker
+ * - `/rollback run` / `runs` / `msg` / `messages` -> message picker (like Pi /tree user-only)
+ * - `/rollback turn` / `turns` / `step` / `steps` -> step/turn picker
+ * - `/rollback checkpoint` / `checkpoints` / `label` / `labels` -> named checkpoint picker
+ * Use `label:<name>` to bypass this for a checkpoint literally named e.g. `run`.
+ */
+export function parseRollbackPickerRequest(raw: string): RollbackPickerRequest | undefined {
+  const input = raw.trim();
+  if (!input) return { filter: "default" };
+  let target = input;
+  let continuePrompt: string | undefined;
+  const delimiter = input.match(/(?:^|\s+)--(?:\s+|$)/);
+  if (delimiter && delimiter.index !== undefined) {
+    target = input.slice(0, delimiter.index).trim();
+    const rest = input.slice(delimiter.index + delimiter[0].length).trim();
+    if (!rest) return undefined; // Let parseRollbackArgs report Missing continuation prompt
+    continuePrompt = rest;
+  }
+  const key = target.toLowerCase();
+  let filter: RollbackPickerFilter | undefined;
+  if (key === "") filter = "default";
+  else if (key === "run" || key === "runs" || key === "msg" || key === "msgs" || key === "message" || key === "messages") filter = "messages";
+  else if (key === "turn" || key === "turns" || key === "step" || key === "steps") filter = "steps";
+  else if (key === "checkpoint" || key === "checkpoints" || key === "label" || key === "labels") filter = "checkpoints";
+  if (!filter) return undefined;
+  return continuePrompt !== undefined ? { filter, continuePrompt } : { filter };
 }
 
 export function currentSeq(ctx: BranchContext): number {
@@ -197,9 +235,11 @@ function humanTarget(value: string): Pick<RollbackArgs, "count" | "targetEntryId
     if (!targetEntryId) throw new Error("Missing entry id after entry:");
     return { targetEntryId };
   }
+  const lastMatch = /^last(?:\s+(\d+))?$/i.exec(input);
+  if (lastMatch) return { runCount: lastMatch[1] ? Number(lastMatch[1]) : 1 };
   const runMatch = /^runs?\s+(\d+)$/i.exec(input);
   if (runMatch) return { runCount: Number(runMatch[1]) };
-  const turnMatch = /^turns?\s+(\d+)$/i.exec(input);
+  const turnMatch = /^(?:turns?|steps?)\s+(\d+)$/i.exec(input);
   if (turnMatch) return { turnCount: Number(turnMatch[1]) };
   // Free-form label, spaces allowed. Use the explicit `label:` prefix only to
   // disambiguate a label that itself looks like another target form.
@@ -271,21 +311,49 @@ function snippet(text: string, max = 48): string {
  * are deliberately collapsed — they carry no information a human can act on.
  */
 export function buildRestoreMenu(ctx: BranchContext, limit = 20): RestoreOption[] {
+  const entries = activeEntries(ctx);
   const all = resolvedCheckpoints(ctx);
   const snippets = new Map<string, string>();
-  for (const entry of activeEntries(ctx)) {
+  const indexById = new Map<string, number>();
+  for (let i = 0; i < entries.length; i += 1) {
+    const entry = entries[i]!;
+    indexById.set(entry.id, i);
     const text = firstUserText(entry);
     if (text) snippets.set(entry.id, snippet(text));
   }
+  const runMessageText = (cpIndex: number): string | undefined => {
+    const cp = all[cpIndex]!;
+    const direct = snippets.get(cp.entryId);
+    if (direct) return direct;
+    // In Pi 1.8+, rollback-before-N-0 is written just before the user message entry.
+    const startPos = indexById.get(cp.resolvedEntryId) ?? indexById.get(cp.entryId) ?? -1;
+    if (startPos < 0) return undefined;
+    let endPos = entries.length;
+    for (let next = cpIndex + 1; next < all.length; next += 1) {
+      if (isRunStartLabel(all[next]!.label)) {
+        const nextPos = indexById.get(all[next]!.resolvedEntryId);
+        if (nextPos !== undefined) {
+          endPos = nextPos;
+          break;
+        }
+      }
+    }
+    for (let i = startPos + 1; i < endPos; i += 1) {
+      const text = snippets.get(entries[i]!.id);
+      if (text) return text;
+    }
+    return undefined;
+  };
   const starts = all.filter((checkpoint) => isRunStartLabel(checkpoint.label));
   const latestRun = starts.length ? Number(RUN_START_LABEL.exec(starts.at(-1)!.label)![1]) : 0;
   const options: RestoreOption[] = [];
-  for (const checkpoint of [...all].reverse()) {
+  for (let i = all.length - 1; i >= 0; i -= 1) {
+    const checkpoint = all[i]!;
     const runStart = RUN_START_LABEL.exec(checkpoint.label);
     if (runStart) {
       const runNo = Number(runStart[1]);
       const runCount = starts.length - starts.indexOf(checkpoint);
-      const message = snippets.get(checkpoint.entryId);
+      const message = runMessageText(i);
       const ago = relativeTime(checkpoint.createdAt);
       const current = runNo === latestRun ? " · current run" : "";
       const display = message ? `“${message}” · ${ago}${current}` : `start of run ${runNo} · ${ago}${current}`;

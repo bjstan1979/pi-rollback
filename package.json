@@ -24,6 +24,7 @@
     "snapshot-store.ts",
     "workspace-roots.ts",
     "targets.ts",
+    "picker.ts",
     "journal.ts",
     "prune.ts",
     "overlay.ts",

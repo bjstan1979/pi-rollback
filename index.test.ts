@@ -30,7 +30,8 @@ import {
   restoreFileState as restoreState,
   type FileState,
 } from "./journal.js";
-import { currentSeq, mutations } from "./targets.js";
+import { currentSeq, mutations, parseRollbackControlCommand, parseRollbackPickerRequest } from "./targets.js";
+import { buildRollbackPickerItems, filterRollbackPickerItems, truncateAnsi } from "./picker.js";
 
 const cleanup: string[] = [];
 const testLayouts = new Map<string, string>();
@@ -150,6 +151,7 @@ function harness(cwd: string, options: { sandboxed?: boolean; deepTracking?: boo
   cleanup.push(sessionStore("session-test"));
   const handlers: Record<string, (event: any, ctx: any) => Promise<any>> = {};
   const commands: Record<string, (args: string, ctx: any) => Promise<void>> = {};
+  const commandDefs: Record<string, { handler: (args: string, ctx: any) => Promise<void>; getArgumentCompletions?: (prefix: string) => any }> = {};
   const tools: string[] = [];
   const toolDefs: Record<string, any> = {};
   const entries: any[] = [{ id: "message-0", type: "message", parentId: null, message: { role: "user", content: [{ type: "text", text: "first user message" }] } }];
@@ -182,7 +184,10 @@ function harness(cwd: string, options: { sandboxed?: boolean; deepTracking?: boo
     exec: options.execImpl ?? exec,
     events: { emit(event: string, data: unknown) { emitted.push({ event, data }); } },
     on(name: string, handler: (event: any, ctx: any) => Promise<any>) { handlers[name] = handler; },
-    registerCommand(name: string, options: { handler: (args: string, ctx: any) => Promise<void> }) { commands[name] = options.handler; },
+    registerCommand(name: string, cmdOpts: { handler: (args: string, ctx: any) => Promise<void>; getArgumentCompletions?: (prefix: string) => any }) {
+      commands[name] = cmdOpts.handler;
+      commandDefs[name] = cmdOpts;
+    },
     registerTool(tool: { name: string }) { tools.push(tool.name); toolDefs[tool.name] = tool; },
     setLabel() {},
     appendEntry(customType: string, data: unknown) {
@@ -266,7 +271,7 @@ function harness(cwd: string, options: { sandboxed?: boolean; deepTracking?: boo
       if (value === undefined) delete process.env[name]; else process.env[name] = value;
     }
   }
-  return { handlers, commands, tools, toolDefs, entries, ctx, notifications, statuses, sentMessages, emitted, pruneRoot, pushUser, navigatedTo: () => navigatedTo, activeEntries: branch };
+  return { handlers, commands, commandDefs, tools, toolDefs, entries, ctx, notifications, statuses, sentMessages, emitted, pruneRoot, pushUser, navigatedTo: () => navigatedTo, activeEntries: branch };
 }
 
 test("root snapshot restores files without touching the project git index", async () => {
@@ -2259,4 +2264,114 @@ test("bulk overlay cap applies changes to disk without journaling blobs or mutat
     run.notifications.some((msg) => /skipped journaling bulk bash command/i.test(msg) && />25 files/.test(msg)),
     `expected bulk skip warning, got: ${JSON.stringify(run.notifications)}`,
   );
+});
+
+test("human-friendly /rollback aliases, picker request parsing, and Pi 1.8+ user-message lookahead", () => {
+  assert.deepEqual(parseRollbackArgs("last"), { runCount: 1 });
+  assert.deepEqual(parseRollbackArgs("last 2"), { runCount: 2 });
+  assert.deepEqual(parseRollbackArgs("last -- 换种方案"), { runCount: 1, continuePrompt: "换种方案" });
+  assert.deepEqual(parseRollbackArgs("step 1"), { turnCount: 1 });
+  assert.deepEqual(parseRollbackArgs("steps 3 -- retry"), { turnCount: 3, continuePrompt: "retry" });
+  assert.deepEqual(parseRollbackArgs("label:last"), { labelQuery: "last" });
+  assert.equal(parseRollbackControlCommand("help"), "help");
+  assert.equal(parseRollbackControlCommand("?"), "help");
+
+  assert.deepEqual(parseRollbackPickerRequest(""), { filter: "default" });
+  assert.deepEqual(parseRollbackPickerRequest("run"), { filter: "messages" });
+  assert.deepEqual(parseRollbackPickerRequest("runs -- 换个方案"), { filter: "messages", continuePrompt: "换个方案" });
+  assert.deepEqual(parseRollbackPickerRequest("turn"), { filter: "steps" });
+  assert.deepEqual(parseRollbackPickerRequest("step"), { filter: "steps" });
+  assert.deepEqual(parseRollbackPickerRequest("checkpoints"), { filter: "checkpoints" });
+  assert.deepEqual(parseRollbackPickerRequest("-- 重试一下"), { filter: "default", continuePrompt: "重试一下" });
+  assert.equal(parseRollbackPickerRequest("run 1"), undefined);
+  assert.equal(parseRollbackPickerRequest("step 2"), undefined);
+  assert.equal(parseRollbackPickerRequest("last"), undefined);
+  assert.equal(parseRollbackPickerRequest("label:run"), undefined);
+  assert.equal(parseRollbackPickerRequest("run --"), undefined);
+
+  // CJK-safe ANSI truncation
+  assert.equal(truncateAnsi("你好世界测试", 6), "你好…");
+
+  // Pi 1.8+ ordering: rollback-before-1-0 sits right BEFORE the user message entry
+  const pi18Branch = [
+    { id: "e0", type: "custom", customType: "init" },
+    { id: "cp1", type: "custom", customType: "pi-rollback-checkpoint", data: { version: 2, entryId: "e0", seq: 0, label: "rollback-before-1-0", createdAt: 1000, mode: "normal" } },
+    { id: "u1", type: "message", message: { role: "user", content: [{ type: "text", text: "查一下大文件" }] } },
+    { id: "m1", type: "custom", customType: "pi-rollback-mutation", data: { version: 2, kind: "file", seq: 1, path: "/tmp/a.txt", before: { kind: "missing" }, after: { kind: "missing" }, source: "tool", createdAt: 1500 } },
+    { id: "cp2", type: "custom", customType: "pi-rollback-checkpoint", data: { version: 2, entryId: "m1", seq: 1, label: "rollback-before-2-0", createdAt: 2000, mode: "normal" } },
+    { id: "u2", type: "message", message: { role: "user", content: [{ type: "text", text: "帮我重构 auth 模块" }] } },
+    { id: "m2", type: "custom", customType: "pi-rollback-mutation", data: { version: 2, kind: "file", seq: 2, path: "/tmp/b.txt", before: { kind: "missing" }, after: { kind: "missing" }, source: "tool", createdAt: 2500 } },
+  ];
+  const fakeCtx = { sessionManager: { getBranch: () => pi18Branch } };
+  const items = buildRollbackPickerItems(fakeCtx as any, 3000);
+  const messages = filterRollbackPickerItems(items, "messages");
+  assert.equal(messages.length, 2);
+  assert.equal(messages[0]!.title, "查一下大文件");
+  assert.equal(messages[0]!.filesAffected, 2);
+  assert.equal(messages[1]!.title, "帮我重构 auth 模块");
+  assert.equal(messages[1]!.filesAffected, 1);
+  assert.equal(messages[1]!.isCurrent, true);
+
+  const menu = buildRestoreMenu(fakeCtx as any);
+  assert.equal(menu[0]!.message, "帮我重构 auth 模块");
+  assert.equal(menu[1]!.message, "查一下大文件");
+});
+
+test("/rollback run opens Pi-tree-style custom picker with search, filter, and -- continue prompt, plus completions & help", async () => {
+  const cwd = mkdtempSync(join(tmpdir(), "pi-rb-picker-"));
+  cleanup.push(cwd);
+  const file = join(cwd, "app.txt");
+  writeFileSync(file, "v0\n");
+
+  const run = harness(cwd);
+  await run.handlers.agent_start!({}, run.ctx);
+  await run.handlers.turn_start!({ turnIndex: 0 }, run.ctx);
+  await run.commands.checkpoint!("重构前", run.ctx);
+  await run.handlers.tool_call!({ toolName: "write", input: { path: "app.txt" } }, run.ctx);
+  writeFileSync(file, "v1\n");
+  await run.handlers.turn_end!({ turnIndex: 0 }, run.ctx);
+
+  run.pushUser("第二句需求：修改登录逻辑");
+  await run.handlers.agent_start!({}, run.ctx);
+  await run.handlers.turn_start!({ turnIndex: 0 }, run.ctx);
+  await run.handlers.tool_call!({ toolName: "write", input: { path: "app.txt" } }, run.ctx);
+  writeFileSync(file, "v2\n");
+  await run.handlers.turn_end!({ turnIndex: 0 }, run.ctx);
+
+  // Completions include both friendly commands and dynamic Chinese checkpoint label
+  const completions = run.commandDefs.rollback!.getArgumentCompletions!("");
+  assert.ok(completions.some((c: any) => c.value === "last"));
+  assert.ok(completions.some((c: any) => c.value === "run"));
+  assert.ok(completions.some((c: any) => c.value === "重构前"));
+
+  // /rollback help prints friendly guide
+  await run.commands.rollback!("help", run.ctx);
+  assert.match(run.notifications.at(-1)!, /\/rollback run/);
+
+  // Simulate Pi TUI ctx.ui.custom: render, press Up to select first message, press Enter
+  let renderedLines: string[] = [];
+  (run.ctx.ui as any).custom = async (factory: any) => {
+    return await new Promise((resolveDone) => {
+      const tui = { terminal: { rows: 24 }, requestRender() {} };
+      const theme = { fg: (_c: string, s: string) => s, bg: (_c: string, s: string) => s, bold: (s: string) => s };
+      const keybindings = {
+        matches(data: string, id: string) {
+          return (data === "\x1b[A" && id === "tui.select.up")
+            || (data === "\x1b[B" && id === "tui.select.down")
+            || (data === "\r" && id === "tui.select.confirm")
+            || (data === "\x1b" && id === "tui.select.cancel");
+        },
+      };
+      const component = factory(tui, theme, keybindings, resolveDone);
+      renderedLines = component.render(80);
+      assert.ok(renderedLines.some((l) => l.includes("[messages]")), "expected [messages] filter badge");
+      assert.ok(renderedLines.some((l) => l.includes("第二句需求：修改登录逻辑")), "expected second user message in picker");
+      component.handleInput("\x1b[A"); // move up to first message
+      component.handleInput("\r");     // confirm
+    });
+  };
+
+  await run.commands.rollback!("run -- 换种方案重做", run.ctx);
+  assert.equal(readFileSync(file, "utf8"), "v0\n");
+  assert.equal(run.sentMessages.at(-1)?.content, "换种方案重做");
 });
