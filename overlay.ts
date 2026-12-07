@@ -57,6 +57,12 @@ import {
 const SAFE_SUDO_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
+function withoutBashEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const copy: NodeJS.ProcessEnv = { ...env };
+  delete copy.BASH_ENV;
+  return copy;
+}
+
 function safeSudoEnv(): NodeJS.ProcessEnv {
   return {
     PATH: SAFE_SUDO_PATH,
@@ -194,7 +200,7 @@ export function cleanupOverlayDir(baseDir: string, allowSudoFallback = false): v
   try {
     rmSync(safeBase, { recursive: true, force: true });
   } catch {}
-  if (allowSudoFallback) {
+  if (allowSudoFallback && safeLstat(safeBase)) {
     const verified = getSafeOverlayTempDir(safeBase);
     if (verified) {
       try {
@@ -274,7 +280,7 @@ function probeHostMntns(host: { uid: number; gid: number }): OverlayProbeResult 
       timeout: 5_000,
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
-      ...(needsSudo ? { env: safeSudoEnv() } : {}),
+      env: needsSudo ? safeSudoEnv() : withoutBashEnv(process.env),
     });
     const stderr = (res.stderr ?? "").trim();
     if (res.error) {
@@ -348,7 +354,7 @@ function probeUserns(host: { uid: number; gid: number }): OverlayProbeResult {
     const res = spawnSync(
       "unshare",
       ["-rm", "sh", "-c", probeScript, "_", opts, lower, mountedFlag, String(host.uid), String(host.gid)],
-      { timeout: 5_000, encoding: "utf8" },
+      { timeout: 5_000, encoding: "utf8", env: withoutBashEnv(process.env) },
     );
     const stderr = (res.stderr ?? "").trim();
     if (res.error) {
@@ -700,6 +706,7 @@ if [ -n "\${11}" ] && [ -d /etc/ssh/ssh_config.d ]; then
     exit 125
   fi
 fi
+unset BASH_ENV
 unshare --user --map-user="$9" --map-group="\${10}" -- sh -c ': > "$1" || exit 125; exec "$2" -c "$3"' _ "$6" "$7" "$8"
 ec=$?
 ${SCAN_DELETED_SCRIPT}
@@ -755,12 +762,13 @@ inner_loader='
     esac
   done <&3
   exec 3<&-
+  unset BASH_ENV
   exec "$1" -c "$2"
 '
 if [ "$9" = "0" ] && [ "\${10}" = "0" ]; then
-  "$env_bin" -i "$bash_bin" -c "$inner_loader" _ "$7" "$8" <&3
+  "$env_bin" -i "$bash_bin" -c "$inner_loader" _ "$7" "$8"
 else
-  setpriv --reuid="$9" --regid="\${10}" --init-groups -- "$env_bin" -i "$bash_bin" -c "$inner_loader" _ "$7" "$8" <&3
+  setpriv --reuid="$9" --regid="\${10}" --init-groups -- "$env_bin" -i "$bash_bin" -c "$inner_loader" _ "$7" "$8"
 fi
 ec=$?
 exec 3<&-
@@ -951,7 +959,7 @@ async function execWithBackend(
   mkdirSync(workDir, { recursive: true });
   mkdirSync(origDir, { recursive: true });
 
-  const targetEnv: NodeJS.ProcessEnv = { ...(options.env ?? process.env), PWD: lower };
+  const targetEnv: NodeJS.ProcessEnv = withoutBashEnv({ ...(options.env ?? process.env), PWD: lower });
   if (useHostMntns) {
     writeEnvNulFile(envFile, targetEnv);
   }

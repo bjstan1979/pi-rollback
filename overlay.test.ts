@@ -552,6 +552,8 @@ test("host-mntns seals control files from uid tampering and hides env secrets fr
       'needle="sk-secret-token-""never-in-cmdline-98765"',
       'CMDLINE=$(tr "\\0" " " < /proc/$$/cmdline) ; case "$CMDLINE" in *"$needle"*) echo "IN_CMDLINE=yes" ;; *) echo "IN_CMDLINE=no" ;; esac',
       'PARENT_CMDLINE=$(tr "\\0" " " < /proc/$PPID/cmdline 2>/dev/null || true) ; case "$PARENT_CMDLINE" in *"$needle"*) echo "IN_PARENT_CMDLINE=yes" ;; *) echo "IN_PARENT_CMDLINE=no" ;; esac',
+      'echo "FD0=$(readlink /proc/self/fd/0 2>/dev/null || true)"',
+      'if { : <&3; } 2>/dev/null; then echo "FD3_CLOSED=no"; else echo "FD3_CLOSED=yes"; fi',
     ].join(" ; "),
     cwd,
     {
@@ -576,6 +578,8 @@ test("host-mntns seals control files from uid tampering and hides env secrets fr
     assert.match(out, new RegExp(`^ENV_SECRET=${secret}$`, "m"));
     assert.match(out, /^IN_CMDLINE=no$/m);
     assert.match(out, /^IN_PARENT_CMDLINE=no$/m);
+    assert.match(out, /^FD0=\/dev\/null$/m);
+    assert.match(out, /^FD3_CLOSED=yes$/m);
   } finally {
     res.cleanup();
   }
@@ -690,6 +694,50 @@ test("canUseOverlayForCwd blocks container roots and comma/colon tempParent, and
     } finally {
       try { chmodSync(lockedDir, 0o700); } catch {}
       try { chmodSync(join(lower, "locked"), 0o700); } catch {}
+    }
+  }
+});
+
+test("execInOverlay strips BASH_ENV across backends so startup scripts cannot cd out of overlay", async (t) => {
+  const backends: Array<"userns" | "host-mntns"> = [];
+  if (isOverlaySupported(false, "userns")) backends.push("userns");
+  if (isOverlaySupported(false, "host-mntns")) backends.push("host-mntns");
+  if (backends.length === 0) {
+    t.skip("OverlayFS not supported on this host");
+    return;
+  }
+
+  const outside = mkdtempSync(join(tmpdir(), "pi-rb-bashenv-out-"));
+  const scriptDir = mkdtempSync(join(tmpdir(), "pi-rb-bashenv-rc-"));
+  cleanup.push(outside, scriptDir);
+  const bashEnvPath = join(scriptDir, "env.sh");
+  writeFileSync(bashEnvPath, `cd ${JSON.stringify(outside)}\nexport BASH_ENV_SOURCED=yes\n`);
+
+  for (const backend of backends) {
+    const cwd = mkdtempSync(join(tmpdir(), `pi-rb-bashenv-${backend}-`));
+    cleanup.push(cwd);
+    const chunks: string[] = [];
+    const res = await execInOverlay(
+      'echo "SOURCED=${BASH_ENV_SOURCED:-no}"; echo "PWD=$(pwd -P)"; echo inside > marker.txt',
+      cwd,
+      {
+        backend,
+        shellPath: "/bin/bash",
+        env: { ...process.env, BASH_ENV: bashEnvPath },
+        onData: (b) => chunks.push(b.toString("utf8")),
+      },
+    );
+    try {
+      assert.equal(res.mounted, true);
+      assert.equal(res.exitCode, 0);
+      const out = chunks.join("");
+      assert.match(out, /^SOURCED=no$/m);
+      assert.equal(existsSync(join(res.upperDir, "marker.txt")), true);
+      assert.equal(existsSync(join(outside, "marker.txt")), false);
+      assert.equal(existsSync(join(cwd, "marker.txt")), false);
+    } finally {
+      res.cleanup();
+      assert.equal(existsSync(res.baseDir), false);
     }
   }
 });

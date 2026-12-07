@@ -18,12 +18,27 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { homedir, tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import test from "node:test";
 
-const root = process.env.PI_RUNTIME_DIR ?? "/home/stan/.local/share/pi-framework/pi-runtime";
+function resolveRuntimeRoot() {
+	if (process.env.PI_RUNTIME_DIR) return process.env.PI_RUNTIME_DIR;
+	try {
+		const entry = fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent"));
+		let dir = dirname(entry);
+		for (let i = 0; i < 4; i++) {
+			if (existsSync(join(dir, "dist", "core", "extensions", "loader.js"))) return dir;
+			const parent = dirname(dir);
+			if (parent === dir) break;
+			dir = parent;
+		}
+	} catch {}
+	return join(homedir(), ".local", "share", "pi-framework", "pi-runtime");
+}
+
+const root = resolveRuntimeRoot();
 const fromRuntime = (path) => import(pathToFileURL(join(root, path)).href);
 const { loadExtensions, createExtensionRuntime } = await fromRuntime("dist/core/extensions/loader.js");
 
