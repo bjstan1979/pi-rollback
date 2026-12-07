@@ -135,14 +135,3 @@ export type ResolvedCheckpoint = Checkpoint & {
   /** The session entry that holds this checkpoint; navigating here keeps it. */
   resolvedEntryId: string;
 };
-
-export interface RestoreOption {
-  /** Line shown in the picker/list. */
-  display: string;
-  /** Exact args that restore this point. */
-  args: Pick<RollbackArgs, "targetEntryId">;
-  /** Human-typable command hint. */
-  command: string;
-  /** True when the option anchors on a user message. */
-  message?: string;
-}

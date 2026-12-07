@@ -452,7 +452,7 @@ test("a named checkpoint survives the rollback that restores it, and turn target
 	await harness.emit("turn_start", { turnIndex: 2 });
 
 	// turn 1 undoes the last completed turn only (the turn-1 write).
-	await harness.runCommand("rollback", "turn 1");
+	await harness.runCommand("rollback", '{"turnCount":1}');
 	assert.equal(await readFile(join(work, "state.txt"), "utf8"), "turn-0");
 	assert.equal(harness.entriesOf("pi-rollback-result").at(-1).ok, true);
 
@@ -600,7 +600,7 @@ test("workspace whitelist and relative bash hints work through the real extensio
 	await writeFile(projFile, "v2\n");
 	await h1.emit("turn_end", { turnIndex: 0 });
 	assert.equal(h1.branch.some((e) => e.customType === "pi-rollback-mutation" && e.data?.kind === "root"), true);
-	await h1.runCommand("rollback", "turn 1");
+	await h1.runCommand("rollback", '{"turnCount":1}');
 	assert.equal(await readFile(projFile, "utf8"), "v1\n");
 
 	// 2. Unwhitelisted $HOME subtree: no root snapshot (bounded size), yet relative sed -i rolls back via blob.
@@ -615,7 +615,7 @@ test("workspace whitelist and relative bash hints work through the real extensio
 	assert.equal(h2.branch.some((e) => e.customType === "pi-rollback-mutation" && e.data?.kind === "root"), false);
 	assert.equal(h2.branch.some((e) => e.customType === "pi-rollback-mutation" && e.data?.kind === "file"), true);
 	assert.equal(existsSync(join(h2.layout, "sessions")), false);
-	await h2.runCommand("rollback", "turn 1");
+	await h2.runCommand("rollback", '{"turnCount":1}');
 	assert.equal(await readFile(messyFile, "utf8"), "safe\n");
 });
 
@@ -654,7 +654,7 @@ test("OverlayFS bash tool captures opaque mutations in unwhitelisted $HOME subtr
 	assert.equal(await readFile(join(messy, "gen.txt"), "utf8"), "hi\n");
 	assert.equal(existsSync(join(subDir, "item.txt")), false);
 
-	await h.runCommand("rollback", "turn 1");
+	await h.runCommand("rollback", '{"turnCount":1}');
 	assert.equal(await readFile(origFile, "utf8"), '{"v":1}\n');
 	assert.equal(existsSync(join(messy, "gen.txt")), false);
 	assert.equal(await readFile(join(subDir, "item.txt"), "utf8"), "cached\n");
@@ -729,8 +729,9 @@ test("/rollback disable, status, and enable work through the real extension load
 	assert.match(h.notifications.at(-1)?.message ?? "", /ENABLED/);
 });
 
-test("/rollback last, /rollback help, and /rollback run picker work through the real extension loader", async (t) => {
+test("unified /rollback command, /rollback help, /rollback last work and /checkpoints is retired", async (t) => {
 	const h = await loadRollback(t, { deepTracking: false, overlayBash: false });
+	assert.equal(h.extension.commands.has("checkpoints"), false);
 	const target = join(h.work, "demo.txt");
 	await writeFile(target, "v1\n");
 
@@ -741,7 +742,9 @@ test("/rollback last, /rollback help, and /rollback run picker work through the 
 	await h.emit("turn_end", { turnIndex: 0 });
 
 	await h.runCommand("rollback", "help");
-	assert.match(h.notifications.at(-1)?.message ?? "", /\/rollback last/);
+	const helpMsg = h.notifications.at(-1)?.message ?? "";
+	assert.match(helpMsg, /\/rollback last/);
+	assert.doesNotMatch(helpMsg, /\/rollback run/);
 
 	// /rollback last rolls back the latest run cleanly
 	await h.runCommand("rollback", "last");

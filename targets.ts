@@ -17,7 +17,6 @@ import {
   type Mutation,
   type RedoRecord,
   type ResolvedCheckpoint,
-  type RestoreOption,
   type RollbackArgs,
   type RollbackResult,
   type RollbackStateRecord,
@@ -105,32 +104,19 @@ export interface RollbackPickerRequest {
 
 /**
  * Match interactive picker invocations:
- * - bare `/rollback` (or `/rollback -- <prompt>`) -> default picker
- * - `/rollback run` / `runs` / `msg` / `messages` -> message picker (like Pi /tree user-only)
- * - `/rollback turn` / `turns` / `step` / `steps` -> step/turn picker
- * - `/rollback checkpoint` / `checkpoints` / `label` / `labels` -> named checkpoint picker
- * Use `label:<name>` to bypass this for a checkpoint literally named e.g. `run`.
+ * only bare `/rollback` (or `/rollback -- <prompt>`) opens the unified picker,
+ * where Tab / Ctrl+U/L/A/D switch views dynamically.
  */
 export function parseRollbackPickerRequest(raw: string): RollbackPickerRequest | undefined {
   const input = raw.trim();
   if (!input) return { filter: "default" };
-  let target = input;
-  let continuePrompt: string | undefined;
   const delimiter = input.match(/(?:^|\s+)--(?:\s+|$)/);
-  if (delimiter && delimiter.index !== undefined) {
-    target = input.slice(0, delimiter.index).trim();
-    const rest = input.slice(delimiter.index + delimiter[0].length).trim();
-    if (!rest) return undefined; // Let parseRollbackArgs report Missing continuation prompt
-    continuePrompt = rest;
-  }
-  const key = target.toLowerCase();
-  let filter: RollbackPickerFilter | undefined;
-  if (key === "") filter = "default";
-  else if (key === "run" || key === "runs" || key === "msg" || key === "msgs" || key === "message" || key === "messages") filter = "messages";
-  else if (key === "turn" || key === "turns" || key === "step" || key === "steps") filter = "steps";
-  else if (key === "checkpoint" || key === "checkpoints" || key === "label" || key === "labels") filter = "checkpoints";
-  if (!filter) return undefined;
-  return continuePrompt !== undefined ? { filter, continuePrompt } : { filter };
+  if (!delimiter || delimiter.index === undefined) return undefined;
+  const target = input.slice(0, delimiter.index).trim();
+  if (target) return undefined;
+  const continuePrompt = input.slice(delimiter.index + delimiter[0].length).trim();
+  if (!continuePrompt) return undefined; // Let parseRollbackArgs report Missing continuation prompt
+  return { filter: "default", continuePrompt };
 }
 
 export function currentSeq(ctx: BranchContext): number {
@@ -237,10 +223,6 @@ function humanTarget(value: string): Pick<RollbackArgs, "count" | "targetEntryId
   }
   const lastMatch = /^last(?:\s+(\d+))?$/i.exec(input);
   if (lastMatch) return { runCount: lastMatch[1] ? Number(lastMatch[1]) : 1 };
-  const runMatch = /^runs?\s+(\d+)$/i.exec(input);
-  if (runMatch) return { runCount: Number(runMatch[1]) };
-  const turnMatch = /^(?:turns?|steps?)\s+(\d+)$/i.exec(input);
-  if (turnMatch) return { turnCount: Number(turnMatch[1]) };
   // Free-form label, spaces allowed. Use the explicit `label:` prefix only to
   // disambiguate a label that itself looks like another target form.
   const targetLabel = input.startsWith("label:") ? input.slice("label:".length).trim() : input;
@@ -260,7 +242,7 @@ export function resolveLabelQuery(all: Checkpoint[], query: string): string {
   const matches = [...new Set(all.filter((checkpoint) => checkpoint.label.toLowerCase().includes(lower)).map((checkpoint) => checkpoint.label))];
   if (matches.length === 1) return matches[0]!;
   if (matches.length > 1) throw new Error(`Ambiguous checkpoint "${trimmed}" — candidates: ${matches.slice(-5).join(", ")}`);
-  throw new Error(`No checkpoint matching "${trimmed}". Run /checkpoints to list available checkpoints.`);
+  throw new Error(`No checkpoint matching "${trimmed}". Run /rollback to browse restore points.`);
 }
 
 export function relativeTime(from: number, now = Date.now()): string {
@@ -286,151 +268,6 @@ export function describeCheckpoint(checkpoint: Checkpoint): string {
 }
 
 export { GENERATED_LABEL, TURN_END_LABEL };
-
-function firstUserText(entry: SessionEntry): string {
-  const message = entry.message;
-  if (!message || message.role !== "user") return "";
-  const content = Array.isArray(message.content) ? message.content : [];
-  for (const block of content) {
-    if (block && typeof block === "object" && (block as { type?: string }).type === "text") {
-      const text = String((block as { text?: unknown }).text ?? "").trim();
-      if (text) return text;
-    }
-  }
-  return "";
-}
-
-function snippet(text: string, max = 48): string {
-  const collapsed = text.replaceAll(/\s+/g, " ").trim();
-  return collapsed.length > max ? `${collapsed.slice(0, max)}…` : collapsed;
-}
-
-/**
- * Build the human-facing restore menu: one entry per user message (run start),
- * plus named checkpoints and destructive guards. Turn-level auto checkpoints
- * are deliberately collapsed — they carry no information a human can act on.
- */
-export function buildRestoreMenu(ctx: BranchContext, limit = 20): RestoreOption[] {
-  const entries = activeEntries(ctx);
-  const all = resolvedCheckpoints(ctx);
-  const snippets = new Map<string, string>();
-  const indexById = new Map<string, number>();
-  for (let i = 0; i < entries.length; i += 1) {
-    const entry = entries[i]!;
-    indexById.set(entry.id, i);
-    const text = firstUserText(entry);
-    if (text) snippets.set(entry.id, snippet(text));
-  }
-  const runMessageText = (cpIndex: number): string | undefined => {
-    const cp = all[cpIndex]!;
-    const direct = snippets.get(cp.entryId);
-    if (direct) return direct;
-    // In Pi 1.8+, rollback-before-N-0 is written just before the user message entry.
-    const startPos = indexById.get(cp.resolvedEntryId) ?? indexById.get(cp.entryId) ?? -1;
-    if (startPos < 0) return undefined;
-    let endPos = entries.length;
-    for (let next = cpIndex + 1; next < all.length; next += 1) {
-      if (isRunStartLabel(all[next]!.label)) {
-        const nextPos = indexById.get(all[next]!.resolvedEntryId);
-        if (nextPos !== undefined) {
-          endPos = nextPos;
-          break;
-        }
-      }
-    }
-    for (let i = startPos + 1; i < endPos; i += 1) {
-      const text = snippets.get(entries[i]!.id);
-      if (text) return text;
-    }
-    return undefined;
-  };
-  const starts = all.filter((checkpoint) => isRunStartLabel(checkpoint.label));
-  const latestRun = starts.length ? Number(RUN_START_LABEL.exec(starts.at(-1)!.label)![1]) : 0;
-  const options: RestoreOption[] = [];
-  for (let i = all.length - 1; i >= 0; i -= 1) {
-    const checkpoint = all[i]!;
-    const runStart = RUN_START_LABEL.exec(checkpoint.label);
-    if (runStart) {
-      const runNo = Number(runStart[1]);
-      const runCount = starts.length - starts.indexOf(checkpoint);
-      const message = runMessageText(i);
-      const ago = relativeTime(checkpoint.createdAt);
-      const current = runNo === latestRun ? " · current run" : "";
-      const display = message ? `“${message}” · ${ago}${current}` : `start of run ${runNo} · ${ago}${current}`;
-      options.push({ display, args: { targetEntryId: checkpoint.resolvedEntryId }, command: `/rollback run ${runCount}`, message });
-      continue;
-    }
-    if (checkpoint.label.startsWith("auto-before-destructive")) {
-      options.push({ display: `! before destructive command · ${relativeTime(checkpoint.createdAt)}`, args: { targetEntryId: checkpoint.resolvedEntryId }, command: `/rollback ${checkpoint.label}` });
-      continue;
-    }
-    if (AUTO_TURN_LABEL.test(checkpoint.label)) continue;
-    options.push({ display: `${checkpoint.label} · ${relativeTime(checkpoint.createdAt)}`, args: { targetEntryId: checkpoint.resolvedEntryId }, command: `/rollback ${checkpoint.label}` });
-  }
-  const visible = limit > 0 ? options.slice(0, limit) : options;
-  // The picker returns the chosen display string, so displays must be unique:
-  // two runs started with the same message ("continue") in the same minute
-  // previously both mapped to the first (newer) option.
-  const seen = new Map<string, number>();
-  for (const option of visible) {
-    const count = (seen.get(option.display) ?? 0) + 1;
-    seen.set(option.display, count);
-    if (count > 1) option.display = `${option.display} (#${count})`;
-  }
-  return visible;
-}
-
-/** Map a picker choice back to its option (displays are unique per menu). */
-export function pickOption(menu: RestoreOption[], choice: string | undefined): RestoreOption | undefined {
-  return choice === undefined ? undefined : menu.find((item) => item.display === choice);
-}
-
-export function formatRestoreMenu(ctx: BranchContext, filter?: string): string {
-  // Filter across the full history first, then cap; filtering the already
-  // truncated top-20 silently missed every older matching message or label.
-  let options = buildRestoreMenu(ctx, filter ? 0 : 20);
-  if (filter) {
-    const needle = filter.toLowerCase();
-    options = options.filter((option) => option.display.toLowerCase().includes(needle)).slice(0, 20);
-    if (!options.length) return `No restore points matching "${filter}".`;
-  }
-  if (!options.length) return "No restore points yet — save one with /checkpoint <label>.";
-  const lines = options.map((option, index) => `${String(index + 1).padStart(2)}. ${option.display}   (${option.command})`);
-  const parts = ["Restore points (newest first — one per message you sent):", ...lines.map((line) => `  ${line}`)];
-  parts.push("Instant: /rollback opens an interactive picker · /checkpoints all lists raw turn-level checkpoints");
-  return parts.join("\n");
-}
-
-export function formatCheckpointList(ctx: CheckpointContext, now = Date.now(), view: { limit?: number; filter?: string } = {}): string {
-  const all = checkpoints(ctx);
-  if (!all.length) return "No rollback checkpoints yet — save one with /checkpoint <label>.";
-  let indexed = all.map((checkpoint, index) => ({ checkpoint, index }));
-  if (view.filter) {
-    const needle = view.filter.toLowerCase();
-    indexed = indexed.filter((item) => item.checkpoint.label.toLowerCase().includes(needle));
-    if (!indexed.length) return `No rollback checkpoints matching "${view.filter}".`;
-  }
-  const limit = view.limit ?? 20;
-  const visible = limit <= 0 ? indexed : indexed.slice(-limit);
-  const hidden = indexed.length - visible.length;
-  const starts = all.filter((item) => isRunStartLabel(item.label));
-  const lines = visible.map(({ checkpoint, index }) => {
-    const back = all.length - 1 - index;
-    const hints: string[] = [];
-    if (back >= 1) hints.push(`/rollback ${back}`);
-    if (isRunStartLabel(checkpoint.label)) {
-      const runCount = starts.length - starts.indexOf(checkpoint);
-      if (runCount >= 1) hints.push(`/rollback run ${runCount}`);
-    }
-    const hint = hints.length ? `   (${hints.join(" · ")})` : "";
-    return `${String(index + 1).padStart(2)}. ${describeCheckpoint(checkpoint)} · ${relativeTime(checkpoint.createdAt, now)}` + hint;
-  });
-  const header = view.filter ? `Rollback checkpoints matching "${view.filter}" (oldest → newest):` : "Rollback checkpoints (oldest → newest):";
-  const parts = [header, ...lines.map((line) => `  ${line}`)];
-  if (hidden > 0) parts.push(`  … ${hidden} older hidden — /checkpoints <n> shows the last n, /checkpoints all shows every entry, /checkpoints <text> filters by label`);
-  parts.push("Restore with: /rollback <label> · /rollback <n> (checkpoints back) · /rollback run <n> · /rollback turn <n> · /redo");
-  return parts.join("\n");
-}
 
 function jsonRollbackArgs(value: unknown): RollbackArgs {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Rollback JSON must be an object");

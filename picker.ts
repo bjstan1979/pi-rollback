@@ -267,9 +267,10 @@ export function buildRollbackPickerItems(ctx: BranchContext, now = Date.now()): 
     });
   }
 
-  // Ensure unique fallbackDisplay strings for ctx.ui.select fallback.
+  // Ensure unique fallbackDisplay strings for ctx.ui.select fallback (newest keeps bare text, older colliding items get (#2), (#3)...).
   const seen = new Map<string, number>();
-  for (const item of items) {
+  for (let i = items.length - 1; i >= 0; i -= 1) {
+    const item = items[i]!;
     const count = (seen.get(item.fallbackDisplay) ?? 0) + 1;
     seen.set(item.fallbackDisplay, count);
     if (count > 1) item.fallbackDisplay = `${item.fallbackDisplay} (#${count})`;

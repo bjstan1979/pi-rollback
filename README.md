@@ -18,50 +18,32 @@ Then restart Pi or run `/reload`. Review the source before installation: Pi exte
 Checkpoints are saved automatically before and after every model turn, so undo targets always exist. The human model is "go back to when I said X": restore points anchor on your messages, not on model turns.
 
 ```text
-/rollback                              # interactive picker (TUI/RPC): one entry per message you sent
-/rollback                              # without dialogs (print/json): one checkpoint back
-/rollback 3                            # three checkpoints back
+/rollback                              # interactive picker (TUI/RPC): browse messages, checkpoints & guards (Tab switches filters)
+/rollback -- Try the smaller fix.      # pick restore point interactively, then immediately send prompt
+/rollback last                         # undo your last message & its file changes
 /rollback before the big refactor      # fuzzy label match (case-insensitive)
-/rollback turn 1                       # undo the last completed turn
-/rollback run 2                        # start of the run before last
 /rollback before refactor -- Try the smaller fix.
 /rollback entry:<session-entry-id>     # exact power-user form
+/rollback disable | enable | status    # pause/resume tracking for this session
 /checkpoint before the big refactor    # bare /checkpoint asks for a label via input dialog
-/checkpoints                           # interactive picker (select + confirm); Esc falls back to the text list
-/checkpoints all                       # raw turn-level list
-/checkpoints 60                        # last 60 raw checkpoints
-/checkpoints refactor                  # filter restore points by label or message text
 /redo
 /rollback-prune
 ```
 
-Both bare `/rollback` and bare `/checkpoints` open the picker in TUI/RPC modes; `/checkpoints` asks for a one-key confirm before restoring, and Esc at any point falls back to (or just shows) the text listing. The picker and listing show each restore point as the message you sent at that moment, plus named checkpoints and `! before destructive command` guards; turn-level auto checkpoints are collapsed because they carry no human-readable meaning.
+Bare `/rollback` (and `/rollback -- <prompt>`) opens the unified interactive picker in TUI/RPC modes (and falls back to undoing 1 checkpoint in print/json modes without UI dialogs). Inside the picker, `Tab` / `Shift+Tab` (or `Ctrl+D/U/L/A`) switches between `[default]`, `[messages]`, `[checkpoints]`, and `[steps]`, and typing searches across labels and message text.
 
-Label matching resolves in order: exact, case-insensitive exact, then unique substring. Ambiguous or unknown labels list candidates instead of guessing. A label that itself looks like a number, `run <n>`, or `turn <n>` can be targeted with the `label:` prefix (for example `/rollback label:run 2`).
+Label matching resolves in order: exact, case-insensitive exact, then unique substring. Ambiguous or unknown labels list candidates instead of guessing. A label that itself looks like a number or `last` can be targeted with the `label:` prefix (for example `/rollback label:last`).
 
-Target forms are explicit and do not shadow each other:
+Direct target forms:
 
 | Form | Meaning |
 |---|---|
-| `<n>` / `count` | n checkpoints back |
-| `turn <n>` / `turns` | undo the last n **completed** turns (lands at the end of the turn before them, or at the run start when that includes the first turn) |
-| `run <n>` / `runs` | start of the n-th agent run back |
+| `last [n]` | undo the last message (or last n messages) |
+| `<n>` | n checkpoints back |
 | `<label>` | fuzzy match on a named checkpoint |
 | `entry:<id>` | exact session entry (power user) |
 
 Rolling back *to* a checkpoint navigates to the checkpoint entry itself, so the restore point stays selectable afterwards (it previously truncated its own record).
-
-`/checkpoints all` prints the raw turn-level list with relative timestamps and the exact command that restores each entry, including run boundaries. It shows every entry; `/checkpoints <n>` shows the last n (all four restore forms work on the full checkpoint list, not just the visible window):
-
-```text
-Rollback checkpoints (oldest → newest):
-  1. run 1 turn 0 start · auto · 12m ago   (/rollback 4 · /rollback run 1)
-  2. run 1 turn 0 end · auto · 11m ago     (/rollback 3)
-  3. before the big refactor · 9m ago      (/rollback 2)
-  4. run 2 turn 0 start · auto · 4m ago    (/rollback 1 · /rollback run 2)
-  … 133 older hidden — /checkpoints <n> shows the last n, /checkpoints all shows every entry, /checkpoints <text> filters by label
-Restore with: /rollback <label> · /rollback <n> · /rollback turn <n> · /rollback run <n> · /redo
-```
 
 ### Agent tools and automatic guards
 
@@ -88,7 +70,7 @@ Completion is persisted as a `pi-rollback-result` session entry and emitted on t
 
 `/redo` reverses the most recent rollback: it restores each mutation's `after` state and navigates back to the exact pre-rollback session leaf, making that branch's checkpoints active again.
 
-Rollback never deletes later checkpoints; they remain on the original inactive branch. Redo returns to that branch, so its checkpoints appear in `/checkpoints` again. Redo is single-level and is refused if the rollback branch or covered files changed, preventing it from overwriting new work.
+Rollback never deletes later checkpoints; they remain on the original inactive branch. Redo returns to that branch, so its checkpoints appear in `/rollback` again. Redo is single-level and is refused if the rollback branch or covered files changed, preventing it from overwriting new work.
 
 ## Tracking modes
 

@@ -6,7 +6,6 @@ import { homedir, tmpdir } from "node:os";
 import { join, win32 } from "node:path";
 import { getAgentDir, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import rollbackExtension, {
-  buildRestoreMenu,
   capture as captureSnapshot,
   parseRollbackArgs,
   fileEditFailureStreak,
@@ -74,30 +73,30 @@ afterEach(() => {
   for (const path of cleanup.splice(0)) rmSync(path, { recursive: true, force: true });
   testLayouts.clear();
 });
-test("parses turn/run/checkpoint targets in both human and JSON forms", () => {
-  assert.deepEqual(parseRollbackArgs("turn 1"), { turnCount: 1 });
-  assert.deepEqual(parseRollbackArgs("turns 3 -- retry"), { turnCount: 3, continuePrompt: "retry" });
-  assert.deepEqual(parseRollbackArgs("run 2"), { runCount: 2 });
+test("parses last/checkpoint/entry targets in both human and JSON forms", () => {
+  assert.deepEqual(parseRollbackArgs("last"), { runCount: 1 });
+  assert.deepEqual(parseRollbackArgs("last 3 -- retry"), { runCount: 3, continuePrompt: "retry" });
   assert.deepEqual(parseRollbackArgs("4"), { count: 4 });
   assert.deepEqual(parseRollbackArgs('{"turnCount":1}'), { turnCount: 1 });
   assert.deepEqual(parseRollbackArgs('{"runCount":2,"count":1}'), { runCount: 2, count: 1 });
   assert.throws(() => parseRollbackArgs('{"turnCount":0}'), /turnCount must be a positive integer/);
-  // A label that looks like a target form stays reachable via the prefix.
+  // Legacy run/turn prefixes are no longer reserved, so free-form labels work naturally.
+  assert.deepEqual(parseRollbackArgs("turn 1"), { labelQuery: "turn 1" });
+  assert.deepEqual(parseRollbackArgs("run 2"), { labelQuery: "run 2" });
   assert.deepEqual(parseRollbackArgs("label:turn 1"), { labelQuery: "turn 1" });
 });
 
 test("parses human-friendly rollback commands and retains JSON compatibility", () => {
   assert.deepEqual(parseRollbackArgs("before-refactor"), { labelQuery: "before-refactor" });
   assert.deepEqual(parseRollbackArgs("before the big refactor"), { labelQuery: "before the big refactor" });
-  assert.deepEqual(parseRollbackArgs("label:run 2"), { labelQuery: "run 2" });
+  assert.deepEqual(parseRollbackArgs("label:last"), { labelQuery: "last" });
   assert.deepEqual(parseRollbackArgs("before-refactor -- Try the smaller fix."), {
     labelQuery: "before-refactor",
     continuePrompt: "Try the smaller fix.",
   });
   assert.deepEqual(parseRollbackArgs("entry:message-42"), { targetEntryId: "message-42" });
   assert.deepEqual(parseRollbackArgs("2 -- Retry carefully."), { count: 2, continuePrompt: "Retry carefully." });
-  assert.deepEqual(parseRollbackArgs("run 2"), { runCount: 2 });
-  assert.deepEqual(parseRollbackArgs("Runs 1 -- Start over"), { runCount: 1, continuePrompt: "Start over" });
+  assert.deepEqual(parseRollbackArgs("Last -- Start over"), { runCount: 1, continuePrompt: "Start over" });
   assert.deepEqual(parseRollbackArgs('{"runCount":1,"requestId":"remote"}'), { runCount: 1, requestId: "remote" });
   assert.deepEqual(parseRollbackArgs('{"targetLabel":"before-refactor"}'), { targetLabel: "before-refactor" });
   assert.throws(() => parseRollbackArgs("before-refactor --"), /Missing continuation prompt/);
@@ -881,7 +880,7 @@ test("turn target undoes the last N completed turns", async () => {
 
   // Asking for more turns than have completed fails loudly (the command handler
   // reports through the UI) instead of guessing.
-  await run.commands.rollback!("turn 2", run.ctx);
+  await run.commands.rollback!('{"turnCount":2}', run.ctx);
   assert.equal(run.notifications.some((message) => /Can roll back at most \d+ turn\(s\)/.test(message)), true);
 });
 
@@ -1037,7 +1036,7 @@ test("registers mutation hooks and commands", () => {
   cleanup.push(cwd);
   const run = harness(cwd);
   assert.deepEqual(Object.keys(run.handlers), ["tool_call", "session_start", "session_shutdown", "agent_start", "turn_start", "turn_end", "context", "agent_settled"]);
-  assert.deepEqual(Object.keys(run.commands), ["checkpoint", "checkpoints", "rollback-prune", "rollback", "redo"]);
+  assert.deepEqual(Object.keys(run.commands), ["checkpoint", "rollback-prune", "rollback", "redo"]);
   assert.deepEqual(run.tools, ["checkpoint", "rollback", "bash"]);
 });
 test("global settings can disable pruning without environment variables", async () => {
@@ -1236,7 +1235,7 @@ test("human run syntax rolls back to the previous agent run", async () => {
   writeFileSync(file, "run two\n");
   await run.handlers.turn_end!({ turnIndex: 0 }, run.ctx);
 
-  await run.commands.rollback!("run 1", run.ctx);
+  await run.commands.rollback!("last", run.ctx);
   assert.equal(readFileSync(file, "utf8"), "run one\n");
 });
 
@@ -1351,28 +1350,11 @@ test("destructive guard checkpoint does not revert earlier same-turn file writes
   assert.equal(readFileSync(file, "utf8"), "kept write\n");
 });
 
-test("checkpoints listing anchors on user messages and hides turn noise", async () => {
-  const cwd = mkdtempSync(join(tmpdir(), "pi-rollback-listing-"));
-  cleanup.push(cwd);
-  const run = harness(cwd);
-
-  await run.handlers.agent_start!({}, run.ctx);
-  await run.handlers.turn_start!({ turnIndex: 0 }, run.ctx);
-  await run.commands.checkpoint!("before refactor", run.ctx);
-  await run.commands.checkpoints!("", run.ctx);
-
-  const text = run.notifications.join("\n");
-  assert.match(text, /Restore points \(newest first — one per message you sent\)/);
-  assert.match(text, /before refactor/);
-  assert.match(text, /first user message/);
-  assert.doesNotMatch(text, /run 1 turn 0 start/);
-  assert.match(text, /Instant: \/rollback opens an interactive picker/);
-});
-
-test("restore menu marks guards and current run, and orders newest first", async () => {
+test("unified picker items mark guards and current message, and /checkpoints command is retired", async () => {
   const cwd = mkdtempSync(join(tmpdir(), "pi-rollback-menu-"));
   cleanup.push(cwd);
   const run = harness(cwd);
+  assert.equal(run.commandDefs.checkpoints, undefined);
 
   run.pushUser("fix the bug");
   await run.handlers.agent_start!({}, run.ctx);
@@ -1385,14 +1367,15 @@ test("restore menu marks guards and current run, and orders newest first", async
   await run.handlers.tool_call!({ toolName: "bash", input: { command: "rm -rf temp" } }, run.ctx);
   await run.handlers.turn_end!({ turnIndex: 0 }, run.ctx);
 
-  const menu = buildRestoreMenu(run.ctx);
-  assert.equal(menu.length, 3);
-  assert.match(menu[0]!.display, /! before destructive command/);
-  assert.match(menu[1]!.display, /now optimize it/);
-  assert.match(menu[1]!.display, /current run/);
-  assert.equal(menu[1]!.command, "/rollback run 1");
-  assert.match(menu[2]!.display, /fix the bug/);
-  assert.equal(menu[2]!.command, "/rollback run 2");
+  const items = filterRollbackPickerItems(buildRollbackPickerItems(run.ctx as any), "default");
+  assert.equal(items.length, 3);
+  assert.equal(items[0]!.kind, "message");
+  assert.match(items[0]!.title, /fix the bug/);
+  assert.equal(items[1]!.kind, "message");
+  assert.match(items[1]!.title, /now optimize it/);
+  assert.equal(items[1]!.isCurrent, true);
+  assert.equal(items[2]!.kind, "guard");
+  assert.match(items[2]!.fallbackDisplay, /! rm -rf temp|! before destructive command/);
 });
 
 test("bare rollback opens an interactive picker and restores the chosen point", async () => {
@@ -1436,98 +1419,6 @@ test("bare rollback keeps count-1 behavior without dialog UI", async () => {
 
   await run.commands.rollback!("", run.ctx);
   assert.equal(readFileSync(file, "utf8"), "original\n");
-});
-
-test("checkpoints listing can expand and filter beyond the default window", async () => {
-  const cwd = mkdtempSync(join(tmpdir(), "pi-rollback-window-"));
-  cleanup.push(cwd);
-  const run = harness(cwd);
-
-  await run.handlers.agent_start!({}, run.ctx);
-  for (let turn = 0; turn < 13; turn += 1) {
-    await run.handlers.turn_start!({ turnIndex: turn }, run.ctx);
-    await run.handlers.turn_end!({ turnIndex: turn }, run.ctx);
-  }
-  await run.commands.checkpoint!("before the big refactor", run.ctx);
-  for (let turn = 13; turn < 15; turn += 1) {
-    await run.handlers.turn_start!({ turnIndex: turn }, run.ctx);
-    await run.handlers.turn_end!({ turnIndex: turn }, run.ctx);
-  }
-
-  run.notifications.length = 0;
-  await run.commands.checkpoints!("", run.ctx);
-  const defaultView = run.notifications.at(-1)!;
-  assert.match(defaultView, /Restore points \(newest first/);
-  assert.match(defaultView, /before the big refactor/);
-  assert.match(defaultView, /first user message/);
-
-  run.notifications.length = 0;
-  await run.commands.checkpoints!("all", run.ctx);
-  const allView = run.notifications.at(-1)!;
-  assert.doesNotMatch(allView, /older hidden/);
-  assert.match(allView, /run 1 turn 0 start/);
-
-  run.notifications.length = 0;
-  await run.commands.checkpoints!("60", run.ctx);
-  const wideView = run.notifications.at(-1)!;
-  assert.doesNotMatch(wideView, /older hidden/);
-
-  run.notifications.length = 0;
-  await run.commands.checkpoints!("big refactor", run.ctx);
-  const filteredView = run.notifications.at(-1)!;
-  assert.match(filteredView, /before the big refactor/);
-  assert.doesNotMatch(filteredView, /first user message/);
-  assert.match(filteredView, /before the big refactor/);
-  assert.doesNotMatch(filteredView, /run 1 turn 0 start/);
-
-  run.notifications.length = 0;
-  await run.commands.checkpoints!("no-such-label", run.ctx);
-  assert.match(run.notifications.at(-1)!, /No restore points matching/);
-});
-
-test("checkpoints command offers the picker with confirm, Esc and decline fall back to listing", async () => {
-  const cwd = mkdtempSync(join(tmpdir(), "pi-rollback-cppicker-"));
-  cleanup.push(cwd, sessionStore("session-test"), snapshotDir(cwd, sessionStore("session-test")));
-  const file = join(cwd, "demo.txt");
-  writeFileSync(file, "original\n");
-
-  const base = () => {
-    const run = harness(cwd, { selectResolver: (choices) => choices.find((choice) => choice.includes("edit the file")) });
-    return run;
-  };
-  const seed = async (run: ReturnType<typeof base>) => {
-    writeFileSync(file, "original\n");
-    run.pushUser("edit the file");
-    await run.handlers.agent_start!({}, run.ctx);
-    await run.handlers.turn_start!({ turnIndex: 0 }, run.ctx);
-    await run.handlers.tool_call!({ toolName: "write", input: { path: file } }, run.ctx);
-    writeFileSync(file, "changed\n");
-    await run.handlers.turn_end!({ turnIndex: 0 }, run.ctx);
-  };
-
-  // Esc in the picker: no rollback, text listing shown
-  const esc = harness(cwd);
-  await seed(esc);
-  esc.notifications.length = 0;
-  await esc.commands.checkpoints!("", esc.ctx);
-  assert.equal(readFileSync(file, "utf8"), "changed\n");
-  assert.match(esc.notifications.join("\n"), /Restore points \(newest first/);
-
-  // Picker selection + confirmed → rollback executes
-  const pick = base();
-  await seed(pick);
-  await pick.commands.checkpoints!("", pick.ctx);
-  assert.equal(readFileSync(file, "utf8"), "original\n");
-  assert.equal((pick.emitted.at(-1)!.data as { targetLabel?: string }).targetLabel, "rollback-before-1-0");
-
-  // Picker selection + declined confirm → cancelled notify + listing, no rollback
-  const decline = harness(cwd, { selectResolver: (choices) => choices.find((choice) => choice.includes("edit the file")), confirmValue: false });
-  await seed(decline);
-  decline.notifications.length = 0;
-  await decline.commands.checkpoints!("", decline.ctx);
-  assert.equal(readFileSync(file, "utf8"), "changed\n");
-  assert.match(decline.notifications.join("\n"), /Rollback cancelled/);
-  assert.match(decline.notifications.join("\n"), /Restore points \(newest first/);
 });
 
 for (const directoryFirst of [false, true]) {
@@ -1584,7 +1475,7 @@ test("picker restores the selected older checkpoint when multiple checkpoints sh
   writeFileSync(file, "original\n");
 
   const run = harness(cwd, {
-    selectResolver: (choices) => choices.find((choice) => choice.includes("(#2)")),
+    selectResolver: (choices) => choices.filter((choice) => choice.includes("[before refactor]"))[1],
   });
   await run.handlers.agent_start!({}, run.ctx);
   await run.handlers.turn_start!({ turnIndex: 0 }, run.ctx);
@@ -1765,7 +1656,7 @@ test("whitelisted workspace root under $HOME restores bash mutations byte-for-by
   await run.handlers.turn_end!({ turnIndex: 0 }, run.ctx);
 
   assert.equal(run.entries.some((entry) => entry.data?.kind === "root"), true);
-  await run.commands.rollback!("turn 1", run.ctx);
+  await run.commands.rollback!('{"turnCount":1}', run.ctx);
   assert.equal(readFileSync(file, "utf8"), "export const version = 1;\n");
   assert.equal(existsSync(generated), false);
 });
@@ -1796,7 +1687,7 @@ test("unwhitelisted $HOME subtree creates zero git tree snapshots while still re
   assert.equal(existsSync(join(snapshotDir(messy, storeForSession), "objects")), false);
 
   // Yet statically resolved file targets are recovered byte-for-byte via lightweight per-file blobs.
-  await run.commands.rollback!("turn 1", run.ctx);
+  await run.commands.rollback!('{"turnCount":1}', run.ctx);
   assert.equal(readFileSync(fileA, "utf8"), "{\"mode\":\"safe\"}\n");
   assert.equal(readFileSync(fileB, "utf8"), "precious\n");
   assert.equal(existsSync(created), false);
@@ -1883,7 +1774,7 @@ test("rollback preflight aborts before touching any file when a later mutation t
   // Replace fileA with a directory before rolling back; preflight must fail before fileB is touched.
   rmSync(fileA);
   mkdirSync(fileA);
-  await run.commands.rollback!("turn 1", run.ctx);
+  await run.commands.rollback!('{"turnCount":1}', run.ctx);
   const res = run.emitted.at(-1)!.data as { ok: boolean; error?: string };
   assert.equal(res.ok, false);
   assert.match(res.error ?? "", /Refusing to replace directory/);
@@ -1982,7 +1873,7 @@ test("regression: overlayOps preserves bash pendingFiles on fallback and capture
   assert.equal(readFileSync(join(cwd, "in.txt"), "utf8"), "overlay-in\n");
   assert.equal(readFileSync(extFile, "utf8"), "mutated-ext\n");
 
-  await run.commands.rollback!("turn 1", run.ctx);
+  await run.commands.rollback!('{"turnCount":1}', run.ctx);
   assert.equal(readFileSync(join(cwd, "in.txt"), "utf8"), "before-in\n");
   assert.equal(readFileSync(extFile, "utf8"), "before-ext\n");
 });
@@ -2180,7 +2071,7 @@ test("regression: currentSeq scans without sorting and bulk overlay mutations ap
       assert.equal(recordedSeqs.at(-1), total);
 
       await run.handlers.turn_end!({ turnIndex: 0 }, run.ctx);
-      await run.commands.rollback!("turn 1", run.ctx);
+      await run.commands.rollback!('{"turnCount":1}', run.ctx);
       assert.equal(readFileSync(join(bulkDir, "f-0.txt"), "utf8"), "payload-0\n");
       assert.equal(readFileSync(join(bulkDir, `f-${total - 1}.txt`), "utf8"), `payload-${total - 1}\n`);
     }
@@ -2266,28 +2157,26 @@ test("bulk overlay cap applies changes to disk without journaling blobs or mutat
   );
 });
 
-test("human-friendly /rollback aliases, picker request parsing, and Pi 1.8+ user-message lookahead", () => {
+test("unified /rollback picker request parsing, last alias, and Pi 1.8+ user-message lookahead", () => {
   assert.deepEqual(parseRollbackArgs("last"), { runCount: 1 });
   assert.deepEqual(parseRollbackArgs("last 2"), { runCount: 2 });
   assert.deepEqual(parseRollbackArgs("last -- 换种方案"), { runCount: 1, continuePrompt: "换种方案" });
-  assert.deepEqual(parseRollbackArgs("step 1"), { turnCount: 1 });
-  assert.deepEqual(parseRollbackArgs("steps 3 -- retry"), { turnCount: 3, continuePrompt: "retry" });
   assert.deepEqual(parseRollbackArgs("label:last"), { labelQuery: "last" });
   assert.equal(parseRollbackControlCommand("help"), "help");
   assert.equal(parseRollbackControlCommand("?"), "help");
 
+  // Only bare /rollback or /rollback -- <prompt> opens the unified picker.
   assert.deepEqual(parseRollbackPickerRequest(""), { filter: "default" });
-  assert.deepEqual(parseRollbackPickerRequest("run"), { filter: "messages" });
-  assert.deepEqual(parseRollbackPickerRequest("runs -- 换个方案"), { filter: "messages", continuePrompt: "换个方案" });
-  assert.deepEqual(parseRollbackPickerRequest("turn"), { filter: "steps" });
-  assert.deepEqual(parseRollbackPickerRequest("step"), { filter: "steps" });
-  assert.deepEqual(parseRollbackPickerRequest("checkpoints"), { filter: "checkpoints" });
   assert.deepEqual(parseRollbackPickerRequest("-- 重试一下"), { filter: "default", continuePrompt: "重试一下" });
+  assert.equal(parseRollbackPickerRequest("run"), undefined);
+  assert.equal(parseRollbackPickerRequest("turn"), undefined);
+  assert.equal(parseRollbackPickerRequest("step"), undefined);
+  assert.equal(parseRollbackPickerRequest("checkpoints"), undefined);
   assert.equal(parseRollbackPickerRequest("run 1"), undefined);
   assert.equal(parseRollbackPickerRequest("step 2"), undefined);
   assert.equal(parseRollbackPickerRequest("last"), undefined);
   assert.equal(parseRollbackPickerRequest("label:run"), undefined);
-  assert.equal(parseRollbackPickerRequest("run --"), undefined);
+  assert.equal(parseRollbackPickerRequest("--"), undefined);
 
   // CJK-safe ANSI truncation
   assert.equal(truncateAnsi("你好世界测试", 6), "你好…");
@@ -2311,19 +2200,16 @@ test("human-friendly /rollback aliases, picker request parsing, and Pi 1.8+ user
   assert.equal(messages[1]!.title, "帮我重构 auth 模块");
   assert.equal(messages[1]!.filesAffected, 1);
   assert.equal(messages[1]!.isCurrent, true);
-
-  const menu = buildRestoreMenu(fakeCtx as any);
-  assert.equal(menu[0]!.message, "帮我重构 auth 模块");
-  assert.equal(menu[1]!.message, "查一下大文件");
 });
 
-test("/rollback run opens Pi-tree-style custom picker with search, filter, and -- continue prompt, plus completions & help", async () => {
+test("unified /rollback custom picker supports Tab filtering and -- continue prompt, with simplified completions & help", async () => {
   const cwd = mkdtempSync(join(tmpdir(), "pi-rb-picker-"));
   cleanup.push(cwd);
   const file = join(cwd, "app.txt");
   writeFileSync(file, "v0\n");
 
   const run = harness(cwd);
+  assert.equal(run.commandDefs.checkpoints, undefined);
   await run.handlers.agent_start!({}, run.ctx);
   await run.handlers.turn_start!({ turnIndex: 0 }, run.ctx);
   await run.commands.checkpoint!("重构前", run.ctx);
@@ -2338,18 +2224,19 @@ test("/rollback run opens Pi-tree-style custom picker with search, filter, and -
   writeFileSync(file, "v2\n");
   await run.handlers.turn_end!({ turnIndex: 0 }, run.ctx);
 
-  // Completions include both friendly commands and dynamic Chinese checkpoint label
+  // Completions include last + control commands + dynamic Chinese label, without run/turn/checkpoints
   const completions = run.commandDefs.rollback!.getArgumentCompletions!("");
   assert.ok(completions.some((c: any) => c.value === "last"));
-  assert.ok(completions.some((c: any) => c.value === "run"));
   assert.ok(completions.some((c: any) => c.value === "重构前"));
+  assert.equal(completions.some((c: any) => c.value === "run" || c.value === "turn" || c.value === "step" || c.value === "checkpoints"), false);
 
-  // /rollback help prints friendly guide
+  // /rollback help prints unified guide without /rollback run
   await run.commands.rollback!("help", run.ctx);
-  assert.match(run.notifications.at(-1)!, /\/rollback run/);
+  assert.match(run.notifications.at(-1)!, /\/rollback last/);
+  assert.doesNotMatch(run.notifications.at(-1)!, /\/rollback run/);
 
-  // Simulate Pi TUI ctx.ui.custom: render, press Up to select first message, press Enter
-  let renderedLines: string[] = [];
+  // Simulate Pi TUI ctx.ui.custom: starts in [default], Tab switches to [messages], Up selects first message, Enter confirms
+  let renderedAfterTab: string[] = [];
   (run.ctx.ui as any).custom = async (factory: any) => {
     return await new Promise((resolveDone) => {
       const tui = { terminal: { rows: 24 }, requestRender() {} };
@@ -2363,15 +2250,18 @@ test("/rollback run opens Pi-tree-style custom picker with search, filter, and -
         },
       };
       const component = factory(tui, theme, keybindings, resolveDone);
-      renderedLines = component.render(80);
-      assert.ok(renderedLines.some((l) => l.includes("[messages]")), "expected [messages] filter badge");
-      assert.ok(renderedLines.some((l) => l.includes("第二句需求：修改登录逻辑")), "expected second user message in picker");
+      const defaultLines = component.render(80);
+      assert.ok(defaultLines.some((l: string) => l.includes("[default]")), "expected [default] initial filter badge");
+      component.handleInput("\t"); // Tab -> [messages]
+      renderedAfterTab = component.render(80);
+      assert.ok(renderedAfterTab.some((l) => l.includes("[messages]")), "expected [messages] filter badge after Tab");
+      assert.ok(renderedAfterTab.some((l) => l.includes("第二句需求：修改登录逻辑")), "expected second user message in picker");
       component.handleInput("\x1b[A"); // move up to first message
       component.handleInput("\r");     // confirm
     });
   };
 
-  await run.commands.rollback!("run -- 换种方案重做", run.ctx);
+  await run.commands.rollback!("-- 换种方案重做", run.ctx);
   assert.equal(readFileSync(file, "utf8"), "v0\n");
   assert.equal(run.sentMessages.at(-1)?.content, "换种方案重做");
 });
@@ -2422,7 +2312,7 @@ test("regression: concurrent rollbacks waking from waitForIdle cannot clobber re
   };
 
   const p1 = run.commands.rollback!("cp-a", run.ctx);
-  const p2 = run.commands.rollback!("turn 1", run.ctx);
+  const p2 = run.commands.rollback!('{"turnCount":1}', run.ctx);
   releaseIdle();
   await Promise.all([p1, p2]);
 

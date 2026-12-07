@@ -68,7 +68,6 @@ import {
   type PendingRoot,
   type RedoRecord,
   type ResolvedCheckpoint,
-  type RestoreOption,
   type RollbackArgs,
   type RollbackResult,
   type RollbackStateRecord,
@@ -95,21 +94,17 @@ import {
 import {
   activeEntries,
   activeRedo,
-  buildRestoreMenu,
   checkpoints,
   compactTimestamp,
   currentSeq,
   describeCheckpoint,
   fileEditFailureStreak,
   findCheckpoint,
-  formatCheckpointList,
-  formatRestoreMenu,
   latestRollbackResult,
   mutations,
   parseRollbackArgs,
   parseRollbackControlCommand,
   parseRollbackPickerRequest,
-  pickOption,
   resolveLabelQuery,
   resolvedCheckpoints,
   rollbackEnabledState,
@@ -118,7 +113,6 @@ import { openRollbackPicker } from "./picker.js";
 
 export {
   ROLLBACK_RESULT_EVENT,
-  buildRestoreMenu,
   capture,
   fileEditFailureStreak,
   parseRollbackArgs,
@@ -131,7 +125,6 @@ export {
   unsafeSnapshotRoot,
   validateStagedPaths,
   type Checkpoint,
-  type RestoreOption,
   type RollbackArgs,
   type RollbackResult,
 };
@@ -1141,54 +1134,6 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
     },
   });
 
-  pi.registerCommand("checkpoints", {
-    description: "Browse restore points: bare opens a picker (Enter selects, Esc lists); all | <n> | <text> = text views",
-    handler: async (args, ctx) => {
-      if (!ctx.hasUI) return;
-      const input = args.trim();
-      try {
-        protectCurrent(ctx);
-        if (!input && (typeof ctx.ui.custom === "function" || typeof ctx.ui.select === "function")) {
-          if (typeof ctx.ui.custom === "function") {
-            const picked = await openRollbackPicker(ctx, { initialFilter: "default" });
-            if (picked) {
-              const confirmed = typeof ctx.ui.confirm === "function"
-                ? await ctx.ui.confirm("Roll back to checkpoint", picked.fallbackDisplay)
-                : true;
-              if (confirmed) {
-                await runRollback({ ...picked.args }, ctx);
-                return;
-              }
-              ctx.ui.notify("Rollback cancelled", "info");
-              return;
-            }
-          } else {
-            const menu = buildRestoreMenu(ctx);
-            if (menu.length) {
-              const choice = await ctx.ui.select("Checkpoints — select to roll back, Esc to list", menu.map((option) => option.display));
-              if (choice !== undefined) {
-                const option = pickOption(menu, choice);
-                if (option) {
-                  const confirmed = typeof ctx.ui.confirm === "function" ? await ctx.ui.confirm("Roll back to checkpoint", choice) : true;
-                  if (confirmed) {
-                    await runRollback({ ...option.args }, ctx);
-                    return;
-                  }
-                  ctx.ui.notify("Rollback cancelled", "info");
-                }
-              }
-            }
-          }
-        }
-        if (/^all$/i.test(input)) ctx.ui.notify(formatCheckpointList(ctx, Date.now(), { limit: 0 }), "info");
-        else if (/^\d+$/.test(input)) ctx.ui.notify(formatCheckpointList(ctx, Date.now(), { limit: Math.max(1, Number(input)) }), "info");
-        else ctx.ui.notify(formatRestoreMenu(ctx, input || undefined), "info");
-      } catch (error) {
-        ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
-      }
-    },
-  });
-
   pi.registerCommand("rollback-prune", {
     description: "Run rollback snapshot retention policy now",
     handler: async (_args, ctx) => {
@@ -1206,10 +1151,6 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
 
   const ROLLBACK_COMPLETIONS: ReadonlyArray<{ value: string; label: string; description: string }> = [
     { value: "last", label: "last", description: "Undo your last message & its file changes" },
-    { value: "run", label: "run", description: "Open picker to choose which message to roll back to" },
-    { value: "turn", label: "turn", description: "Open picker to choose which step/turn to roll back to" },
-    { value: "step", label: "step", description: "Open step picker (or 'step <n>' to undo N steps)" },
-    { value: "checkpoints", label: "checkpoints", description: "Open picker filtered to named checkpoints" },
     { value: "disable", label: "disable", description: "Pause rollback tracking for this session" },
     { value: "enable", label: "enable", description: "Resume rollback tracking for this session" },
     { value: "status", label: "status", description: "Show rollback status, overlay mode, and limits" },
@@ -1217,18 +1158,16 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
   ];
 
   const ROLLBACK_HELP_TEXT = [
-    "/rollback — interactive restore-point picker (↑/↓ move, Tab filter, type to search, Enter rollback)",
-    "/rollback run — open picker filtered to your sent messages (choose which message to return to)",
-    "/rollback turn | step — open picker filtered to individual steps",
+    "/rollback — interactive restore-point picker (↑/↓ move, Tab filter messages/checkpoints/steps, type to search, Enter rollback)",
     "/rollback last [n] — undo your last message (or last n messages)",
     "/rollback <label> — restore a named /checkpoint (fuzzy match; use label:<name> to disambiguate)",
-    "/rollback <target> -- <prompt> — roll back and immediately continue with a new prompt",
+    "/rollback [<target>] -- <prompt> — roll back and immediately continue with a new prompt",
     "/rollback disable | enable | status — pause/resume tracking for this session (e.g. before bulk cleanup)",
     "/redo — undo the most recent /rollback",
   ].join("\n");
 
   pi.registerCommand("rollback", {
-    description: "Interactive restore-point picker (like /tree) or direct rollback: /rollback [run | turn | last | <label> | disable | enable | status | help] [-- <continue prompt>]",
+    description: "Interactive restore-point picker (Tab filters messages/checkpoints/steps) or direct rollback: /rollback [last | <label> | disable | enable | status | help] [-- <continue prompt>]",
     getArgumentCompletions: (prefix: string) => {
       const needle = prefix.trim().toLowerCase();
       const dynamicLabels = recentNamedLabels.map((name) => ({
@@ -1301,52 +1240,21 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
             ctx.ui.notify("No restore points yet — save one with /checkpoint <label>.", "info");
             return;
           }
-          if (typeof ctx.ui.custom === "function") {
-            const picked = await openRollbackPicker(ctx, {
-              initialFilter: pickerRequest.filter,
-              continuePrompt: pickerRequest.continuePrompt,
-            });
-            if (!picked) {
-              ctx.ui.notify("Rollback cancelled", "info");
-              return;
-            }
-            const nextArgs: RollbackArgs = { ...picked.args };
-            if (pickerRequest.continuePrompt !== undefined) nextArgs.continuePrompt = pickerRequest.continuePrompt;
-            await runRollback(nextArgs, ctx);
+          const picked = await openRollbackPicker(ctx, {
+            initialFilter: pickerRequest.filter,
+            continuePrompt: pickerRequest.continuePrompt,
+          });
+          if (!picked) {
+            ctx.ui.notify("Rollback cancelled", "info");
             return;
           }
-          // Fallback when only ctx.ui.select is available (RPC / minimal harnesses).
-          if (pickerRequest.filter === "default" && pickerRequest.continuePrompt === undefined) {
-            const menu = buildRestoreMenu(ctx);
-            if (menu.length) {
-              const choice = await ctx.ui.select("Roll back to…", menu.map((option) => option.display));
-              if (choice === undefined) {
-                ctx.ui.notify("Rollback cancelled", "info");
-                return;
-              }
-              const option = pickOption(menu, choice);
-              if (option) {
-                await runRollback({ ...option.args }, ctx);
-                return;
-              }
-            }
-          } else {
-            const picked = await openRollbackPicker(ctx, {
-              initialFilter: pickerRequest.filter,
-              continuePrompt: pickerRequest.continuePrompt,
-            });
-            if (!picked) {
-              ctx.ui.notify("Rollback cancelled", "info");
-              return;
-            }
-            const nextArgs: RollbackArgs = { ...picked.args };
-            if (pickerRequest.continuePrompt !== undefined) nextArgs.continuePrompt = pickerRequest.continuePrompt;
-            await runRollback(nextArgs, ctx);
-            return;
-          }
+          const nextArgs: RollbackArgs = { ...picked.args };
+          if (pickerRequest.continuePrompt !== undefined) nextArgs.continuePrompt = pickerRequest.continuePrompt;
+          await runRollback(nextArgs, ctx);
+          return;
         }
         if (pickerRequest && raw.trim()) {
-          throw new Error("Interactive picker requires TUI; use /rollback last, /rollback run <n>, or /rollback <label>.");
+          throw new Error("Interactive picker requires TUI; use /rollback last or /rollback <label>.");
         }
         const args = parseRollbackArgs(raw);
         if (args.labelQuery !== undefined) {
@@ -1398,7 +1306,10 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
       const checkpoint = await saveCheckpoint(pi, ctx, label, sandboxed, labeledEntries);
       refreshNamedLabels(ctx);
       if (!checkpoint) return { content: [{ type: "text", text: "No session entry to checkpoint." }], details: { saved: false } };
-      return { content: [{ type: "text", text: `Checkpoint saved: ${label}\n\n${formatRestoreMenu(ctx)}` }], details: { saved: true, label } };
+      return {
+        content: [{ type: "text", text: `Checkpoint saved: ${label}\n\nInstant: /rollback opens an interactive picker (or restore directly with /rollback ${label}).` }],
+        details: { saved: true, label },
+      };
     },
   });
 
@@ -1411,7 +1322,7 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
       "Call checkpoint with a short label before risky or hard-to-reverse work (bulk edits, migrations, destructive shell commands); it is cheap and makes an exact restore possible later. Automatic checkpoints already bracket every turn, and destructive shell commands are auto-guarded (label prefix auto-before-destructive).",
       "rollback targets: turns=N undoes the last N completed turns (the useful default for a failed repair), runs=N returns to the start of the Nth agent run back, count=N counts checkpoints back like /rollback <n>, and targetLabel/targetEntryId restore an explicit checkpoint. With no target it returns to the start of the current run. The rollback executes only after your current assistant response finishes (not between tool calls); after calling rollback, do NOT call any more tools — end your response immediately with a brief text message.",
       "Roll back proactively, without waiting for the user, when the same failure repeats, when two consecutive attempts to change the same file both fail, when fixes start spreading across files or overwriting earlier work, or when the evidence shows the approach is wrong. Prefer rollback over stacking another speculative patch.",
-      "For an isolated mistake with a clear local fix, use edit instead. Before rolling back proactively, avoid discarding validated work from the current run; use a precise edit or an explicit checkpoint when only part of the run is wrong. Slash commands available to the user are /checkpoint <label>, /checkpoints, /rollback (opens an interactive picker; direct forms <label> | <n> | run <n> | turn <n> [-- <continue prompt>]), and /redo.",
+      "For an isolated mistake with a clear local fix, use edit instead. Before rolling back proactively, avoid discarding validated work from the current run; use a precise edit or an explicit checkpoint when only part of the run is wrong. Slash commands available to the user are /checkpoint <label>, /rollback (opens an interactive picker; direct forms last [n] | <label> | <n> [-- <continue prompt>]), and /redo.",
     ],
     parameters: Type.Object({
       targetLabel: Type.Optional(Type.String({ description: "Exact or fuzzy (case-insensitive, unique substring) label of a named checkpoint." })),
