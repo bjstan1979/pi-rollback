@@ -348,6 +348,8 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
   let agentRun = 0;
   let currentTurnIndex = 0;
   let rollbackDisabled = false;
+  let activeNavOp: "rollback" | "redo" | undefined;
+  let pendingToolRollback: { targetLabel: string; targetEntryId: string; run: number } | undefined;
   let guardedTurn: string | undefined;
   let unsafeRootWarned = false;
   const emittedResultKeys = new Set<string>();
@@ -641,6 +643,13 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
   };
 
   pi.on("tool_call", async (event, ctx) => {
+    if (pendingToolRollback && pendingToolRollback.run === agentRun) {
+      return {
+        block: true,
+        terminate: true,
+        reason: `A rollback to "${pendingToolRollback.targetLabel}" is already queued and waiting for this response to finish. Do NOT call any more tools — end your response now so the rollback executes immediately.`,
+      };
+    }
     if (rollbackDisabled) return;
     try {
       // Inside the try: a lease error (e.g. a concurrent prune holding the lock)
@@ -723,6 +732,8 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
     referencedMemo = undefined;
     agentRun = 0;
     rollbackDisabled = false;
+    activeNavOp = undefined;
+    pendingToolRollback = undefined;
     emittedResultKeys.clear();
     try {
       rollbackDisabled = !rollbackEnabledState(ctx);
@@ -766,6 +777,7 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
 
   pi.on("agent_start", async () => {
     agentRun += 1;
+    pendingToolRollback = undefined;
   });
 
   pi.on("turn_start", async (event, ctx) => {
@@ -873,12 +885,28 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
 
   const runRollback = async (args: RollbackArgs, ctx: ExtensionCommandContext): Promise<void> => {
     let target: ResolvedCheckpoint | undefined;
+    let acquiredLock = false;
     try {
       if (args.requestId !== undefined && (!args.requestId.trim() || Buffer.byteLength(args.requestId, "utf8") > 128)) {
         throw new Error("Rollback requestId must be 1-128 bytes");
       }
+      if (activeNavOp) {
+        const msg = `Rollback skipped because another ${activeNavOp} is already in progress`;
+        if (args.requestId !== undefined) publishRollbackResult({ requestId: args.requestId, ok: false, error: msg });
+        if (ctx.hasUI) ctx.ui.notify(msg, "warning");
+        return;
+      }
       await protectCurrentWithRetry(ctx);
       await ctx.waitForIdle();
+      if (activeNavOp) {
+        const msg = `Rollback skipped because another ${activeNavOp} is already in progress`;
+        if (args.requestId !== undefined) publishRollbackResult({ requestId: args.requestId, ok: false, error: msg });
+        if (ctx.hasUI) ctx.ui.notify(msg, "warning");
+        return;
+      }
+      activeNavOp = "rollback";
+      acquiredLock = true;
+      pendingToolRollback = undefined;
       await flushPending(ctx);
       await captureExternalChanges(ctx, true);
       target = findCheckpoint(ctx, args);
@@ -986,12 +1014,25 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
         error: message,
       });
       if (ctx.hasUI) ctx.ui.notify(message, "error");
+    } finally {
+      if (acquiredLock) activeNavOp = undefined;
     }
   };
 
   const runRedo = async (ctx: ExtensionCommandContext): Promise<void> => {
+    let acquiredLock = false;
     try {
+      if (activeNavOp) {
+        if (ctx.hasUI) ctx.ui.notify(`Redo skipped because another ${activeNavOp} is already in progress`, "warning");
+        return;
+      }
       await ctx.waitForIdle();
+      if (activeNavOp) {
+        if (ctx.hasUI) ctx.ui.notify(`Redo skipped because another ${activeNavOp} is already in progress`, "warning");
+        return;
+      }
+      activeNavOp = "redo";
+      acquiredLock = true;
       const active = activeRedo(ctx);
       if (!active || ctx.sessionManager.getLeafId() !== active.entryId) throw new Error("Nothing to redo, or the rollback branch has advanced");
       await flushPending(ctx);
@@ -1046,10 +1087,13 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
       if (ctx.hasUI) ctx.ui.notify(`Redid ${files} file(s) and restored checkpoint branch ${redo.targetLabel}`, "info");
     } catch (error) {
       if (ctx.hasUI) ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
+    } finally {
+      if (acquiredLock) activeNavOp = undefined;
     }
   };
 
   pi.on("agent_settled", async (_event, ctx) => {
+    pendingToolRollback = undefined;
     if (rollbackDisabled) return;
     try {
       protectCurrent(ctx);
@@ -1359,7 +1403,7 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
     promptSnippet: "Roll back conversation and journaled workspace files to an earlier turn, run, or checkpoint",
     promptGuidelines: [
       "Call checkpoint with a short label before risky or hard-to-reverse work (bulk edits, migrations, destructive shell commands); it is cheap and makes an exact restore possible later. Automatic checkpoints already bracket every turn, and destructive shell commands are auto-guarded (label prefix auto-before-destructive).",
-      "rollback targets: turns=N undoes the last N completed turns (the useful default for a failed repair), runs=N returns to the start of the Nth agent run back, count=N counts checkpoints back like /rollback <n>, and targetLabel/targetEntryId restore an explicit checkpoint. With no target it returns to the start of the current run. The rollback is queued after the current turn, so stop making changes after calling it.",
+      "rollback targets: turns=N undoes the last N completed turns (the useful default for a failed repair), runs=N returns to the start of the Nth agent run back, count=N counts checkpoints back like /rollback <n>, and targetLabel/targetEntryId restore an explicit checkpoint. With no target it returns to the start of the current run. The rollback executes only after your current assistant response finishes (not between tool calls); after calling rollback, do NOT call any more tools — end your response immediately with a brief text message.",
       "Roll back proactively, without waiting for the user, when the same failure repeats, when two consecutive attempts to change the same file both fail, when fixes start spreading across files or overwriting earlier work, or when the evidence shows the approach is wrong. Prefer rollback over stacking another speculative patch.",
       "For an isolated mistake with a clear local fix, use edit instead. Before rolling back proactively, avoid discarding validated work from the current run; use a precise edit or an explicit checkpoint when only part of the run is wrong. Slash commands available to the user are /checkpoint <label>, /checkpoints, /rollback (opens an interactive picker; direct forms <label> | <n> | run <n> | turn <n> [-- <continue prompt>]), and /redo.",
     ],
@@ -1395,8 +1439,13 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
       if (params.continuePrompt !== undefined) forwarded.continuePrompt = params.continuePrompt;
       if (params.summarize !== undefined) forwarded.summarize = params.summarize;
       await pi.sendUserMessage(`/rollback ${JSON.stringify(forwarded)}`, { deliverAs: "followUp", expandPromptTemplates: true });
+      pendingToolRollback = {
+        targetLabel: describeCheckpoint(target),
+        targetEntryId: target.resolvedEntryId,
+        run: agentRun,
+      };
       return {
-        content: [{ type: "text", text: `Queued rollback to "${describeCheckpoint(target)}" after the current turn. Stop making changes now; everything after that point, including this turn, will be discarded.` }],
+        content: [{ type: "text", text: `Queued rollback to "${describeCheckpoint(target)}". It executes ONLY after your current response finishes (not between tool calls). Do NOT call any more tools — end your response with a brief text message now so the rollback runs immediately.` }],
         details: { ...forwarded, targetLabel: target.label },
       };
     },

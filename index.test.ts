@@ -2375,3 +2375,65 @@ test("/rollback run opens Pi-tree-style custom picker with search, filter, and -
   assert.equal(readFileSync(file, "utf8"), "v0\n");
   assert.equal(run.sentMessages.at(-1)?.content, "换种方案重做");
 });
+
+test("regression: concurrent rollbacks waking from waitForIdle cannot clobber restored files, and tool_call blocks follow-up tools once rollback is queued", async () => {
+  const cwd = mkdtempSync(join(tmpdir(), "pi-rb-race-"));
+  cleanup.push(cwd);
+  const file = join(cwd, "rollback-test.txt");
+  writeFileSync(file, "FINAL-TEST-A\n");
+
+  const run = harness(cwd);
+  await run.handlers.agent_start!({}, run.ctx);
+  await run.handlers.turn_start!({ turnIndex: 0 }, run.ctx);
+  await run.handlers.tool_call!({ toolName: "write", input: { path: "rollback-test.txt" } }, run.ctx);
+  writeFileSync(file, "FINAL-TEST-A\n");
+  await run.handlers.turn_end!({ turnIndex: 0 }, run.ctx);
+
+  await run.commands.checkpoint!("cp-a", run.ctx);
+  await run.handlers.turn_start!({ turnIndex: 1 }, run.ctx);
+  await run.handlers.tool_call!({ toolName: "write", input: { path: "rollback-test.txt" } }, run.ctx);
+  writeFileSync(file, "FINAL-TEST-B\n");
+  await run.handlers.turn_end!({ turnIndex: 1 }, run.ctx);
+
+  // 1. After LLM calls rollback tool, any further tool_call in the same run is blocked with terminate:true.
+  const toolRes = await run.toolDefs.rollback.execute("rb-1", { targetLabel: "cp-a" }, undefined, undefined, run.ctx);
+  assert.match(toolRes.content[0].text, /Do NOT call any more tools/i);
+  const blocked = await run.handlers.tool_call!({ toolName: "bash", input: { command: "cat rollback-test.txt" } }, run.ctx);
+  assert.equal(blocked?.block, true);
+  assert.equal(blocked?.terminate, true);
+  assert.match(blocked?.reason ?? "", /already queued/i);
+
+  // 2. Simulate two overlapping /rollback commands waking up together from waitForIdle() while navigateTree is async.
+  let releaseIdle!: () => void;
+  const idleGate = new Promise<void>((resolveGate) => { releaseIdle = resolveGate; });
+  run.ctx.waitForIdle = () => idleGate;
+
+  let navActive = false;
+  const origNav = run.ctx.navigateTree;
+  run.ctx.navigateTree = async (target: string) => {
+    if (navActive) throw new Error("Wait for the current compaction or tree navigation to finish before navigating the session tree.");
+    navActive = true;
+    await new Promise((r) => setTimeout(r, 30));
+    try {
+      return await origNav(target);
+    } finally {
+      navActive = false;
+    }
+  };
+
+  const p1 = run.commands.rollback!("cp-a", run.ctx);
+  const p2 = run.commands.rollback!("turn 1", run.ctx);
+  releaseIdle();
+  await Promise.all([p1, p2]);
+
+  // Restored file MUST stay FINAL-TEST-A (not clobbered back to FINAL-TEST-B by the losing rollback's abort handler).
+  assert.equal(readFileSync(file, "utf8"), "FINAL-TEST-A\n");
+  assert.ok(
+    run.notifications.some((msg) => /Rollback skipped because another rollback is already in progress/.test(msg)),
+    `expected concurrent skip warning, got: ${JSON.stringify(run.notifications)}`,
+  );
+
+  // After rollback completes, tool_call is unblocked again.
+  const afterBlocked = await run.handlers.tool_call!({ toolName: "bash", input: { command: "echo ok" } }, run.ctx);
+  assert.equal(afterBlocked, undefined);
+});
