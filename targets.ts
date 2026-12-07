@@ -1,6 +1,7 @@
 import {
   AUTO_TURN_LABEL,
   CHECKPOINT_TYPE,
+  GAP_TYPE,
   GENERATED_LABEL,
   MUTATION_TYPE,
   REDO_TYPE,
@@ -11,6 +12,8 @@ import {
   VERSION,
   isRunStartLabel,
   type ActiveRedo,
+  type BatchFileChange,
+  type BatchMutation,
   type BranchContext,
   type Checkpoint,
   type CheckpointContext,
@@ -18,10 +21,12 @@ import {
   type RedoRecord,
   type ResolvedCheckpoint,
   type RollbackArgs,
+  type RollbackGapRecord,
   type RollbackResult,
   type RollbackStateRecord,
   type SessionEntry,
 } from "./types.js";
+import { readBatchManifest } from "./journal.js";
 
 export function activeEntries(ctx: BranchContext): SessionEntry[] {
   return ctx.sessionManager.getBranch() as SessionEntry[];
@@ -40,13 +45,42 @@ export function mutations(ctx: BranchContext): Mutation[] {
   for (const entry of activeEntries(ctx)) {
     if (entry.type !== "custom" || entry.customType !== MUTATION_TYPE) continue;
     const item = entry.data as Partial<Mutation> | undefined;
-    if (item?.version !== VERSION || (item.kind !== "file" && item.kind !== "root")) continue;
+    if (item?.version !== VERSION || (item.kind !== "file" && item.kind !== "root" && item.kind !== "batch")) continue;
     const mutation = item as Mutation;
     if (mutation.seq < prevSeq) sorted = false;
     prevSeq = mutation.seq;
     result.push(mutation);
   }
   return sorted ? result : result.sort((a, b) => a.seq - b.seq);
+}
+
+export function resolveBatchChanges(mutation: BatchMutation, blobRoot?: string): BatchFileChange[] {
+  if (Array.isArray(mutation.changes)) return mutation.changes;
+  if (typeof mutation.manifestBlob === "string") return readBatchManifest(mutation.manifestBlob, blobRoot);
+  return [];
+}
+
+export function countMutationFiles(selected: readonly Mutation[]): number {
+  let total = 0;
+  for (const m of selected) {
+    if (m.kind === "batch") total += m.changeCount;
+    else total += 1;
+  }
+  return total;
+}
+
+export function rollbackGaps(ctx: BranchContext): Array<{ entryId: string; index: number; data: RollbackGapRecord }> {
+  const entries = activeEntries(ctx);
+  const gaps: Array<{ entryId: string; index: number; data: RollbackGapRecord }> = [];
+  for (let i = 0; i < entries.length; i += 1) {
+    const entry = entries[i]!;
+    if (entry.type !== "custom" || entry.customType !== GAP_TYPE) continue;
+    const data = entry.data as Partial<RollbackGapRecord> | undefined;
+    if (data?.version === 1 && (data.reason === "disabled" || data.reason === "bulk-cap")) {
+      gaps.push({ entryId: entry.id, index: i, data: data as RollbackGapRecord });
+    }
+  }
+  return gaps;
 }
 
 /** Return checkpoints in causal session-branch order (immune to wall-clock skew). */
@@ -126,7 +160,7 @@ export function currentSeq(ctx: BranchContext): number {
     const item = entry.data as Partial<Mutation> | undefined;
     if (
       item?.version === VERSION
-      && (item.kind === "file" || item.kind === "root")
+      && (item.kind === "file" || item.kind === "root" || item.kind === "batch")
       && typeof item.seq === "number"
       && item.seq > max
     ) {

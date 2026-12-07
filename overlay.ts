@@ -34,6 +34,7 @@ import {
   readFileSync,
   readlinkSync,
   realpathSync,
+  renameSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -48,6 +49,7 @@ import {
   type FileState,
   isUnsafeRootContainer,
   isWithin,
+  removeEmptyDirSafe,
   restoreFileState,
   sameFileState,
   storeBlob,
@@ -525,6 +527,8 @@ export interface CommitOverlayOptions {
 export interface CommitOverlayResult {
   changes: OverlayFileChange[];
   touchedPaths: string[];
+  /** Newly created directories (canonical paths) recorded for safe empty-dir cleanup on rollback. */
+  createdDirs: string[];
   skippedBulk?: OverlaySkippedBulk;
 }
 
@@ -1398,6 +1402,80 @@ function estimateOverlayCommit(
   return { files, bytes, exceeded };
 }
 
+const ASYNC_YIELD_BATCH = 32;
+
+function yieldEventLoop(): Promise<void> {
+  return new Promise((resolveTick) => setImmediate(resolveTick));
+}
+
+function isRenameFallbackError(err: unknown): boolean {
+  const code = (err as NodeJS.ErrnoException | undefined)?.code;
+  return code === "EXDEV" || code === "EPERM" || code === "EACCES" || code === "EROFS";
+}
+
+/**
+ * Commit a regular file from `upperPath` to `lowerPath`.
+ * When `useFsync` is false (bulk commits), attempts same-filesystem atomic `renameSync`
+ * to eliminate a redundant full-file write; falls back to `writeAtomicFile` on cross-device mounts.
+ */
+function commitRegularFileToLower(
+  upperPath: string,
+  lowerPath: string,
+  fileMode: number,
+  content: Buffer,
+  useFsync: boolean,
+): void {
+  if (!useFsync) {
+    try {
+      chmodSync(upperPath, fileMode);
+      mkdirSync(dirname(lowerPath), { recursive: true });
+      renameSync(upperPath, lowerPath);
+      return;
+    } catch (err) {
+      if (!isRenameFallbackError(err)) throw err;
+    }
+  }
+  writeAtomicFile(lowerPath, content, { mode: fileMode, tempPrefix: `.${basename(lowerPath)}.pi-ovl-`, fsync: useFsync });
+}
+
+/**
+ * Apply a single non-directory leaf entry in `applyOverlayDirect`.
+ * Uses same-filesystem atomic `renameSync` for regular files to avoid reading/copying bytes entirely.
+ */
+function applyDirectFileLeaf(upperPath: string, lowerPath: string, ust: Stats, touched: Set<string>): void {
+  if (ust.isCharacterDevice() && ust.rdev === 0) {
+    rmSync(lowerPath, { recursive: true, force: true });
+    touched.add(lowerPath);
+    return;
+  }
+  if (ust.isSymbolicLink()) {
+    const target = readlinkSync(upperPath);
+    if (safeLstat(lowerPath)) rmSync(lowerPath, { recursive: true, force: true });
+    mkdirSync(dirname(lowerPath), { recursive: true });
+    symlinkSync(target, lowerPath);
+    touched.add(lowerPath);
+    return;
+  }
+  if (ust.isFile()) {
+    const fileMode = ust.mode & 0o777;
+    const lst = safeLstat(lowerPath);
+    if (lst && !lst.isFile()) rmSync(lowerPath, { recursive: true, force: true });
+    try {
+      mkdirSync(dirname(lowerPath), { recursive: true });
+      renameSync(upperPath, lowerPath);
+      chmodSync(lowerPath, fileMode);
+      touched.add(lowerPath);
+      return;
+    } catch (err) {
+      if (!isRenameFallbackError(err)) throw err;
+    }
+    if ((fileMode & 0o400) === 0) chmodSync(upperPath, fileMode | 0o400);
+    const content = readFileSync(upperPath);
+    writeAtomicFile(lowerPath, content, { mode: fileMode, tempPrefix: `.${basename(lowerPath)}.pi-ovl-`, fsync: false });
+    touched.add(lowerPath);
+  }
+}
+
 /** Apply overlay mutations directly to `canonicalLower` without blob journaling (used when bulk caps trigger). */
 function applyOverlayDirect(
   canonicalLower: string,
@@ -1425,11 +1503,6 @@ function applyOverlayDirect(
       const lowerPath = resolve(canonicalLower, rel);
       if (!isWithin(canonicalLower, lowerPath, false)) continue;
       const ust = lstatSync(upperPath);
-      if (ust.isCharacterDevice() && ust.rdev === 0) {
-        rmSync(lowerPath, { recursive: true, force: true });
-        touched.add(lowerPath);
-        continue;
-      }
       if (ust.isDirectory()) {
         const dirMode = ust.mode & 0o777;
         if ((dirMode & 0o700) !== 0o700) chmodSync(upperPath, dirMode | 0o700);
@@ -1458,33 +1531,177 @@ function applyOverlayDirect(
         }
         continue;
       }
-      if (ust.isSymbolicLink()) {
-        const target = readlinkSync(upperPath);
-        if (safeLstat(lowerPath)) rmSync(lowerPath, { recursive: true, force: true });
-        mkdirSync(dirname(lowerPath), { recursive: true });
-        symlinkSync(target, lowerPath);
-        touched.add(lowerPath);
-        continue;
-      }
-      if (ust.isFile()) {
-        const fileMode = ust.mode & 0o777;
-        if ((fileMode & 0o400) === 0) chmodSync(upperPath, fileMode | 0o400);
-        const lst = safeLstat(lowerPath);
-        if (lst && !lst.isFile()) rmSync(lowerPath, { recursive: true, force: true });
-        const content = readFileSync(upperPath);
-        writeAtomicFile(lowerPath, content, { mode: fileMode, tempPrefix: `.${basename(lowerPath)}.pi-ovl-`, fsync: false });
-        touched.add(lowerPath);
-      }
+      applyDirectFileLeaf(upperPath, lowerPath, ust, touched);
     }
   };
   if (existsSync(upperDir)) walkUpper(upperDir, "");
   return [...touched];
 }
 
+async function applyOverlayDirectAsync(
+  canonicalLower: string,
+  upperDir: string,
+  deletedRelPaths: readonly string[],
+): Promise<string[]> {
+  const touched = new Set<string>();
+  let ops = 0;
+  for (const rel of deletedRelPaths) {
+    if (!rel || isRollbackStoreRel(rel)) continue;
+    const lowerPath = resolve(canonicalLower, rel);
+    if (!isWithin(canonicalLower, lowerPath, false)) continue;
+    const upperPath = resolve(upperDir, rel);
+    const ust = safeLstat(upperPath);
+    if (ust && !(ust.isCharacterDevice() && ust.rdev === 0)) continue;
+    if (safeLstat(lowerPath)) {
+      rmSync(lowerPath, { recursive: true, force: true });
+      touched.add(lowerPath);
+    }
+    if ((ops += 1) % ASYNC_YIELD_BATCH === 0) await yieldEventLoop();
+  }
+  const walkUpper = async (curUpper: string, curRel: string): Promise<void> => {
+    for (const name of readdirSync(curUpper)) {
+      const rel = curRel ? join(curRel, name) : name;
+      if (isRollbackStoreRel(rel)) continue;
+      const upperPath = join(curUpper, name);
+      const lowerPath = resolve(canonicalLower, rel);
+      if (!isWithin(canonicalLower, lowerPath, false)) continue;
+      const ust = lstatSync(upperPath);
+      if (ust.isDirectory()) {
+        const dirMode = ust.mode & 0o777;
+        if ((dirMode & 0o700) !== 0o700) chmodSync(upperPath, dirMode | 0o700);
+        let lst = safeLstat(lowerPath);
+        if (lst && !lst.isDirectory()) {
+          rmSync(lowerPath, { recursive: true, force: true });
+          lst = undefined;
+        }
+        const created = !lst;
+        const origLowerMode = lst ? (lst.mode & 0o777) : undefined;
+        if (created) {
+          mkdirSync(lowerPath, { recursive: true, mode: dirMode | 0o700 });
+        } else if (origLowerMode !== undefined && (origLowerMode & 0o700) !== 0o700) {
+          chmodSync(lowerPath, origLowerMode | 0o700);
+        }
+        try {
+          await walkUpper(upperPath, rel);
+        } finally {
+          if (created && (dirMode & 0o700) !== 0o700) {
+            chmodSync(lowerPath, dirMode);
+          } else if (!created && origLowerMode !== undefined && dirMode !== origLowerMode) {
+            chmodSync(lowerPath, dirMode);
+          } else if (!created && origLowerMode !== undefined && (origLowerMode & 0o700) !== 0o700) {
+            chmodSync(lowerPath, origLowerMode);
+          }
+        }
+        continue;
+      }
+      applyDirectFileLeaf(upperPath, lowerPath, ust, touched);
+      if ((ops += 1) % ASYNC_YIELD_BATCH === 0) await yieldEventLoop();
+    }
+  };
+  if (existsSync(upperDir)) await walkUpper(upperDir, "");
+  return [...touched];
+}
+
+function commitUpperLeaf(
+  upperPath: string,
+  lowerPath: string,
+  ust: Stats,
+  blobRoot: string,
+  changes: Map<string, OverlayFileChange>,
+  touched: Set<string>,
+  blobOptions: { fsync?: boolean },
+  useFsync: boolean,
+): void {
+  // OverlayFS whiteout (char device 0:0): path was deleted.
+  if (ust.isCharacterDevice() && ust.rdev === 0) {
+    deleteLowerPath(lowerPath, blobRoot, changes, blobOptions);
+    touched.add(lowerPath);
+    return;
+  }
+
+  if (ust.isSymbolicLink()) {
+    const target = readlinkSync(upperPath);
+    let lst: Stats | undefined;
+    try { lst = lstatSync(lowerPath); } catch {}
+    let before: FileState;
+    if (lst?.isDirectory()) {
+      captureDirectoryFilesAsDeleted(lowerPath, blobRoot, changes, blobOptions);
+      rmSync(lowerPath, { recursive: true, force: true });
+      before = { kind: "missing" };
+    } else if (lst) {
+      before = changes.get(lowerPath)?.before ?? captureFileState(lowerPath, blobRoot, blobOptions);
+      changes.set(lowerPath, { path: lowerPath, before, after: { kind: "missing" } });
+      rmSync(lowerPath, { force: true });
+    } else {
+      before = changes.get(lowerPath)?.before ?? { kind: "missing" };
+      changes.set(lowerPath, { path: lowerPath, before, after: { kind: "missing" } });
+    }
+    mkdirSync(dirname(lowerPath), { recursive: true });
+    symlinkSync(target, lowerPath);
+    touched.add(lowerPath);
+    const after: FileState = { kind: "symlink", target };
+    if (!sameFileState(before, after)) changes.set(lowerPath, { path: lowerPath, before, after });
+    else changes.delete(lowerPath);
+    return;
+  }
+
+  if (ust.isFile()) {
+    const fileMode = ust.mode & 0o777;
+    if ((fileMode & 0o400) === 0) {
+      chmodSync(upperPath, fileMode | 0o400);
+    }
+    let lst: Stats | undefined;
+    try { lst = lstatSync(lowerPath); } catch {}
+    let before: FileState;
+    if (lst?.isDirectory()) {
+      captureDirectoryFilesAsDeleted(lowerPath, blobRoot, changes, blobOptions);
+      rmSync(lowerPath, { recursive: true, force: true });
+      before = { kind: "missing" };
+      changes.set(lowerPath, { path: lowerPath, before, after: { kind: "missing" } });
+    } else if (lst?.isFile() || lst?.isSymbolicLink()) {
+      before = changes.get(lowerPath)?.before ?? captureFileState(lowerPath, blobRoot, blobOptions);
+      changes.set(lowerPath, { path: lowerPath, before, after: { kind: "missing" } });
+      if (lst.isSymbolicLink()) rmSync(lowerPath, { force: true });
+    } else {
+      before = changes.get(lowerPath)?.before ?? { kind: "missing" };
+      changes.set(lowerPath, { path: lowerPath, before, after: { kind: "missing" } });
+      if (lst) rmSync(lowerPath, { force: true });
+    }
+    const content = readFileSync(upperPath);
+    const afterBlob = storeBlob(content, blobRoot, blobOptions);
+    commitRegularFileToLower(upperPath, lowerPath, fileMode, content, useFsync);
+    const after: FileState = { kind: "file", blob: afterBlob, mode: fileMode };
+    touched.add(lowerPath);
+    if (!sameFileState(before, after)) {
+      changes.set(lowerPath, { path: lowerPath, before, after });
+    } else {
+      changes.delete(lowerPath);
+    }
+  }
+}
+
+function rollbackPartialOverlayCommit(
+  changes: Map<string, OverlayFileChange>,
+  createdDirs: Set<string>,
+  blobRoot: string,
+): void {
+  const recorded = [...changes.values()];
+  for (const change of recorded.reverse()) {
+    try {
+      restoreFileState(change.path, change.before, blobRoot);
+    } catch {
+      // Best-effort recovery; never mask the original commit failure.
+    }
+  }
+  for (const dir of [...createdDirs].sort((a, b) => b.length - a.length)) {
+    removeEmptyDirSafe(dir);
+  }
+}
+
 /**
  * Commit all changes recorded in `upperDir` (plus `deletedRelPaths` from opaque
  * directories) back to `lowerDir`, returning exact per-file `before`/`after`
- * `FileState` diffs backed by `BLOB_ROOT`.
+ * `FileState` diffs backed by `BLOB_ROOT` plus newly created directories.
  */
 export function commitOverlay(
   lowerDir: string,
@@ -1499,173 +1716,182 @@ export function commitOverlay(
   const estimate = estimateOverlayCommit(canonicalLower, upperDir, deletedRelPaths, maxFiles, maxBytes);
   if (estimate.exceeded) {
     const touchedPaths = applyOverlayDirect(canonicalLower, upperDir, deletedRelPaths);
-    return { changes: [], touchedPaths, skippedBulk: estimate.exceeded };
+    return { changes: [], touchedPaths, createdDirs: [], skippedBulk: estimate.exceeded };
   }
   const useFsync = options.fsync ?? (estimate.files <= BULK_FSYNC_SKIP_THRESHOLD);
   const blobOptions = { fsync: useFsync };
   const changes = new Map<string, OverlayFileChange>();
   const touched = new Set<string>();
-
-  // Transaction: if any disk write fails part-way, restore every path captured
-  // so far from its pre-committed blob before rethrowing. This prevents a
-  // half-written lowerdir that has no matching rollback mutation record.
-  const rollbackPartialCommit = (): void => {
-    // Restore in reverse insertion order: a directory replaced by a file records
-    // its children first and the parent path last, so the parent (recorded as
-    // missing) must be removed before the children recreate the directory tree.
-    const recorded = [...changes.values()];
-    for (const change of recorded.reverse()) {
-      try {
-        restoreFileState(change.path, change.before, blobRoot);
-      } catch {
-        // Best-effort recovery; never mask the original commit failure.
-      }
-    }
-  };
+  const createdDirs = new Set<string>();
 
   try {
-  // 1. Apply deletions discovered from opaque directories / whiteouts first,
-  //    so recreated files in step 2 cleanly land on top of them.
-  for (const rel of deletedRelPaths) {
-    if (!rel || isRollbackStoreRel(rel)) continue;
-    const lowerPath = resolve(canonicalLower, rel);
-    if (!isWithin(canonicalLower, lowerPath, false)) continue;
-    // If upperDir recreated this exact path as a non-whiteout, step 2 handles replacement.
-    const upperPath = resolve(upperDir, rel);
-    let upperExists = false;
-    try {
-      const ust = lstatSync(upperPath);
-      upperExists = !(ust.isCharacterDevice() && ust.rdev === 0);
-    } catch {}
-    if (upperExists) continue;
-    deleteLowerPath(lowerPath, blobRoot, changes, blobOptions);
-    touched.add(lowerPath);
-  }
-
-  // 2. Walk upperDir and commit creations, modifications, symlinks, and whiteouts.
-  const walkUpper = (curUpper: string, curRel: string): void => {
-    for (const name of readdirSync(curUpper)) {
-      const rel = curRel ? join(curRel, name) : name;
-      if (isRollbackStoreRel(rel)) continue;
-      const upperPath = join(curUpper, name);
+    for (const rel of deletedRelPaths) {
+      if (!rel || isRollbackStoreRel(rel)) continue;
       const lowerPath = resolve(canonicalLower, rel);
       if (!isWithin(canonicalLower, lowerPath, false)) continue;
-
-      const ust = lstatSync(upperPath);
-
-      // OverlayFS whiteout (char device 0:0): path was deleted.
-      if (ust.isCharacterDevice() && ust.rdev === 0) {
-        deleteLowerPath(lowerPath, blobRoot, changes, blobOptions);
-        touched.add(lowerPath);
-        continue;
-      }
-
-      if (ust.isDirectory()) {
-        const dirMode = ust.mode & 0o777;
-        if ((dirMode & 0o700) !== 0o700) {
-          chmodSync(upperPath, dirMode | 0o700);
-        }
-        let lst: Stats | undefined;
-        try { lst = lstatSync(lowerPath); } catch {}
-        if (lst && !lst.isDirectory()) {
-          // Regular file or symlink replaced by a directory.
-          deleteLowerPath(lowerPath, blobRoot, changes, blobOptions);
-          lst = undefined;
-        }
-        const created = !lst;
-        const origLowerMode = lst ? (lst.mode & 0o777) : undefined;
-        if (created) {
-          // Create with owner rwx so child entries can be committed, then apply final mode below.
-          mkdirSync(lowerPath, { recursive: true, mode: dirMode | 0o700 });
-        } else if (origLowerMode !== undefined && (origLowerMode & 0o700) !== 0o700) {
-          chmodSync(lowerPath, origLowerMode | 0o700);
-        }
-        try {
-          walkUpper(upperPath, rel);
-        } finally {
-          if (created && (dirMode & 0o700) !== 0o700) {
-            chmodSync(lowerPath, dirMode);
-          } else if (!created && origLowerMode !== undefined && dirMode !== origLowerMode) {
-            chmodSync(lowerPath, dirMode);
-          } else if (!created && origLowerMode !== undefined && (origLowerMode & 0o700) !== 0o700) {
-            chmodSync(lowerPath, origLowerMode);
-          }
-        }
-        continue;
-      }
-
-      if (ust.isSymbolicLink()) {
-        const target = readlinkSync(upperPath);
-        let lst: Stats | undefined;
-        try { lst = lstatSync(lowerPath); } catch {}
-        let before: FileState;
-        if (lst?.isDirectory()) {
-          captureDirectoryFilesAsDeleted(lowerPath, blobRoot, changes, blobOptions);
-          rmSync(lowerPath, { recursive: true, force: true });
-          before = { kind: "missing" };
-        } else if (lst) {
-          before = changes.get(lowerPath)?.before ?? captureFileState(lowerPath, blobRoot, blobOptions);
-          // Record pre-state before mutating lowerPath so rollbackPartialCommit recovers it on failure.
-          changes.set(lowerPath, { path: lowerPath, before, after: { kind: "missing" } });
-          rmSync(lowerPath, { force: true });
-        } else {
-          before = changes.get(lowerPath)?.before ?? { kind: "missing" };
-          changes.set(lowerPath, { path: lowerPath, before, after: { kind: "missing" } });
-        }
-        mkdirSync(dirname(lowerPath), { recursive: true });
-        symlinkSync(target, lowerPath);
-        touched.add(lowerPath);
-        const after: FileState = { kind: "symlink", target };
-        if (!sameFileState(before, after)) changes.set(lowerPath, { path: lowerPath, before, after });
-        else changes.delete(lowerPath);
-        continue;
-      }
-
-      if (ust.isFile()) {
-        const fileMode = ust.mode & 0o777;
-        if ((fileMode & 0o400) === 0) {
-          chmodSync(upperPath, fileMode | 0o400);
-        }
-        let lst: Stats | undefined;
-        try { lst = lstatSync(lowerPath); } catch {}
-        let before: FileState;
-        if (lst?.isDirectory()) {
-          // Directory replaced by a regular file.
-          captureDirectoryFilesAsDeleted(lowerPath, blobRoot, changes, blobOptions);
-          rmSync(lowerPath, { recursive: true, force: true });
-          before = { kind: "missing" };
-          changes.set(lowerPath, { path: lowerPath, before, after: { kind: "missing" } });
-        } else if (lst?.isFile() || lst?.isSymbolicLink()) {
-          before = changes.get(lowerPath)?.before ?? captureFileState(lowerPath, blobRoot, blobOptions);
-          // Record pre-state before mutating lowerPath so rollbackPartialCommit recovers it on failure.
-          changes.set(lowerPath, { path: lowerPath, before, after: { kind: "missing" } });
-          if (lst.isSymbolicLink()) rmSync(lowerPath, { force: true });
-        } else {
-          before = changes.get(lowerPath)?.before ?? { kind: "missing" };
-          changes.set(lowerPath, { path: lowerPath, before, after: { kind: "missing" } });
-          if (lst) rmSync(lowerPath, { force: true });
-        }
-        const content = readFileSync(upperPath);
-        writeAtomicFile(lowerPath, content, { mode: fileMode, tempPrefix: `.${basename(lowerPath)}.pi-ovl-`, fsync: useFsync });
-        const after: FileState = { kind: "file", blob: storeBlob(content, blobRoot, blobOptions), mode: fileMode };
-        touched.add(lowerPath);
-        if (!sameFileState(before, after)) {
-          changes.set(lowerPath, { path: lowerPath, before, after });
-        } else {
-          changes.delete(lowerPath);
-        }
-      }
+      const upperPath = resolve(upperDir, rel);
+      let upperExists = false;
+      try {
+        const ust = lstatSync(upperPath);
+        upperExists = !(ust.isCharacterDevice() && ust.rdev === 0);
+      } catch {}
+      if (upperExists) continue;
+      deleteLowerPath(lowerPath, blobRoot, changes, blobOptions);
+      touched.add(lowerPath);
     }
-  };
+
+    const walkUpper = (curUpper: string, curRel: string): void => {
+      for (const name of readdirSync(curUpper)) {
+        const rel = curRel ? join(curRel, name) : name;
+        if (isRollbackStoreRel(rel)) continue;
+        const upperPath = join(curUpper, name);
+        const lowerPath = resolve(canonicalLower, rel);
+        if (!isWithin(canonicalLower, lowerPath, false)) continue;
+
+        const ust = lstatSync(upperPath);
+        if (ust.isDirectory()) {
+          const dirMode = ust.mode & 0o777;
+          if ((dirMode & 0o700) !== 0o700) chmodSync(upperPath, dirMode | 0o700);
+          let lst: Stats | undefined;
+          try { lst = lstatSync(lowerPath); } catch {}
+          if (lst && !lst.isDirectory()) {
+            deleteLowerPath(lowerPath, blobRoot, changes, blobOptions);
+            lst = undefined;
+          }
+          const created = !lst;
+          const origLowerMode = lst ? (lst.mode & 0o777) : undefined;
+          if (created) {
+            mkdirSync(lowerPath, { recursive: true, mode: dirMode | 0o700 });
+            createdDirs.add(lowerPath);
+          } else if (origLowerMode !== undefined && (origLowerMode & 0o700) !== 0o700) {
+            chmodSync(lowerPath, origLowerMode | 0o700);
+          }
+          try {
+            walkUpper(upperPath, rel);
+          } finally {
+            if (created && (dirMode & 0o700) !== 0o700) {
+              chmodSync(lowerPath, dirMode);
+            } else if (!created && origLowerMode !== undefined && dirMode !== origLowerMode) {
+              chmodSync(lowerPath, dirMode);
+            } else if (!created && origLowerMode !== undefined && (origLowerMode & 0o700) !== 0o700) {
+              chmodSync(lowerPath, origLowerMode);
+            }
+          }
+          continue;
+        }
+        commitUpperLeaf(upperPath, lowerPath, ust, blobRoot, changes, touched, blobOptions, useFsync);
+      }
+    };
 
     if (existsSync(upperDir)) walkUpper(upperDir, "");
   } catch (error) {
-    rollbackPartialCommit();
+    rollbackPartialOverlayCommit(changes, createdDirs, blobRoot);
     throw error;
   }
 
   return {
     changes: [...changes.values()],
     touchedPaths: [...touched],
+    createdDirs: [...createdDirs],
+  };
+}
+
+/**
+ * Asynchronous event-loop-friendly variant of `commitOverlay` used by live `bash` tool execution.
+ * Yields to the Node event loop every `ASYNC_YIELD_BATCH` entries so large commits never freeze the TUI.
+ */
+export async function commitOverlayAsync(
+  lowerDir: string,
+  upperDir: string,
+  deletedRelPaths: readonly string[],
+  blobRoot = defaultBlobRoot(),
+  options: CommitOverlayOptions = {},
+): Promise<CommitOverlayResult> {
+  const canonicalLower = realpathSync(lowerDir);
+  const maxFiles = options.maxFiles ?? DEFAULT_MAX_OVERLAY_FILES;
+  const maxBytes = options.maxBytes ?? DEFAULT_MAX_OVERLAY_BYTES;
+  const estimate = estimateOverlayCommit(canonicalLower, upperDir, deletedRelPaths, maxFiles, maxBytes);
+  if (estimate.exceeded) {
+    const touchedPaths = await applyOverlayDirectAsync(canonicalLower, upperDir, deletedRelPaths);
+    return { changes: [], touchedPaths, createdDirs: [], skippedBulk: estimate.exceeded };
+  }
+  const useFsync = options.fsync ?? (estimate.files <= BULK_FSYNC_SKIP_THRESHOLD);
+  const blobOptions = { fsync: useFsync };
+  const changes = new Map<string, OverlayFileChange>();
+  const touched = new Set<string>();
+  const createdDirs = new Set<string>();
+  let ops = 0;
+
+  try {
+    for (const rel of deletedRelPaths) {
+      if (!rel || isRollbackStoreRel(rel)) continue;
+      const lowerPath = resolve(canonicalLower, rel);
+      if (!isWithin(canonicalLower, lowerPath, false)) continue;
+      const upperPath = resolve(upperDir, rel);
+      let upperExists = false;
+      try {
+        const ust = lstatSync(upperPath);
+        upperExists = !(ust.isCharacterDevice() && ust.rdev === 0);
+      } catch {}
+      if (upperExists) continue;
+      deleteLowerPath(lowerPath, blobRoot, changes, blobOptions);
+      touched.add(lowerPath);
+      if ((ops += 1) % ASYNC_YIELD_BATCH === 0) await yieldEventLoop();
+    }
+
+    const walkUpper = async (curUpper: string, curRel: string): Promise<void> => {
+      for (const name of readdirSync(curUpper)) {
+        const rel = curRel ? join(curRel, name) : name;
+        if (isRollbackStoreRel(rel)) continue;
+        const upperPath = join(curUpper, name);
+        const lowerPath = resolve(canonicalLower, rel);
+        if (!isWithin(canonicalLower, lowerPath, false)) continue;
+
+        const ust = lstatSync(upperPath);
+        if (ust.isDirectory()) {
+          const dirMode = ust.mode & 0o777;
+          if ((dirMode & 0o700) !== 0o700) chmodSync(upperPath, dirMode | 0o700);
+          let lst: Stats | undefined;
+          try { lst = lstatSync(lowerPath); } catch {}
+          if (lst && !lst.isDirectory()) {
+            deleteLowerPath(lowerPath, blobRoot, changes, blobOptions);
+            lst = undefined;
+          }
+          const created = !lst;
+          const origLowerMode = lst ? (lst.mode & 0o777) : undefined;
+          if (created) {
+            mkdirSync(lowerPath, { recursive: true, mode: dirMode | 0o700 });
+            createdDirs.add(lowerPath);
+          } else if (origLowerMode !== undefined && (origLowerMode & 0o700) !== 0o700) {
+            chmodSync(lowerPath, origLowerMode | 0o700);
+          }
+          try {
+            await walkUpper(upperPath, rel);
+          } finally {
+            if (created && (dirMode & 0o700) !== 0o700) {
+              chmodSync(lowerPath, dirMode);
+            } else if (!created && origLowerMode !== undefined && dirMode !== origLowerMode) {
+              chmodSync(lowerPath, dirMode);
+            } else if (!created && origLowerMode !== undefined && (origLowerMode & 0o700) !== 0o700) {
+              chmodSync(lowerPath, origLowerMode);
+            }
+          }
+          continue;
+        }
+        commitUpperLeaf(upperPath, lowerPath, ust, blobRoot, changes, touched, blobOptions, useFsync);
+        if ((ops += 1) % ASYNC_YIELD_BATCH === 0) await yieldEventLoop();
+      }
+    };
+
+    if (existsSync(upperDir)) await walkUpper(upperDir, "");
+  } catch (error) {
+    rollbackPartialOverlayCommit(changes, createdDirs, blobRoot);
+    throw error;
+  }
+
+  return {
+    changes: [...changes.values()],
+    touchedPaths: [...touched],
+    createdDirs: [...createdDirs],
   };
 }

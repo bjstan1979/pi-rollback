@@ -750,3 +750,36 @@ test("unified /rollback command, /rollback help, /rollback last work and /checkp
 	await h.runCommand("rollback", "last");
 	assert.equal(await readFile(target, "utf8"), "v1\n");
 });
+
+test("batch mutations, empty directory cleanup, and disabled gap records work through the real extension loader", async (t) => {
+	const h = await loadRollback(t, { deepTracking: false, overlayBash: false });
+
+	await h.emit("agent_start", {});
+	await h.emit("turn_start", { turnIndex: 0 });
+	await h.runCommand("checkpoint", "start");
+
+	// Multi-file tool writes inside a new nested directory batch cleanly and remove empty dirs on rollback
+	const nestedA = join(h.work, "pkg", "sub", "a.txt");
+	const nestedB = join(h.work, "pkg", "sub", "b.txt");
+	await h.emit("tool_call", { toolName: "write", input: { path: "pkg/sub/a.txt" } });
+	await h.emit("tool_call", { toolName: "write", input: { path: "pkg/sub/b.txt" } });
+	await mkdir(join(h.work, "pkg", "sub"), { recursive: true });
+	await writeFile(nestedA, "A\n");
+	await writeFile(nestedB, "B\n");
+	await h.emit("turn_end", { turnIndex: 0 });
+
+	const batchEntries = h.branch.filter((e) => e.customType === "pi-rollback-mutation" && e.data?.kind === "batch");
+	assert.equal(batchEntries.length, 1);
+	assert.equal(batchEntries[0].data.changeCount, 2);
+
+	// Disabled tool mutation emits a pi-rollback-gap entry
+	await h.runCommand("rollback", "disable");
+	await h.emit("tool_call", { toolName: "write", input: { path: "skip.txt" } });
+	await h.runCommand("rollback", "enable");
+	assert.equal(h.branch.some((e) => e.customType === "pi-rollback-gap" && e.data?.reason === "disabled"), true);
+
+	await h.runCommand("rollback", "start");
+	assert.equal(existsSync(nestedA), false);
+	assert.equal(existsSync(nestedB), false);
+	assert.equal(existsSync(join(h.work, "pkg")), false);
+});

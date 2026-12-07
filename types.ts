@@ -6,6 +6,7 @@ export const MUTATION_TYPE = "pi-rollback-mutation";
 export const RESULT_TYPE = "pi-rollback-result";
 export const REDO_TYPE = "pi-rollback-redo";
 export const STATE_TYPE = "pi-rollback-state";
+export const GAP_TYPE = "pi-rollback-gap";
 export const CONTEXT_MESSAGE_TYPE = "pi-rollback-context";
 export const ROLLBACK_RESULT_EVENT = "pi-rollback:result";
 export const VERSION = 2;
@@ -18,7 +19,13 @@ export const GENERATED_LABEL = /^(?:rollback-(?:before|after)-\d+-\d+|auto-befor
 export const isRunStartLabel = (label: string): boolean => RUN_START_LABEL.test(label);
 
 export type RootState = { root: string; tree: string; storeBase: string };
-export type Mutation = FileMutation | RootMutation;
+export type Mutation = FileMutation | RootMutation | BatchMutation;
+
+export interface BatchFileChange {
+  path: string;
+  before: FileState;
+  after: FileState;
+}
 
 export interface Checkpoint {
   version: typeof VERSION;
@@ -37,6 +44,24 @@ export interface FileMutation {
   path: string;
   before: FileState;
   after: FileState;
+  /** Newly created ancestor directories to safely rmdir if empty on rollback. */
+  createdDirs?: string[];
+  source: "tool" | "external";
+  createdAt: number;
+}
+
+export interface BatchMutation {
+  version: typeof VERSION;
+  kind: "batch";
+  seq: number;
+  /** Inline file changes for small/medium batches (<= 32 files). */
+  changes?: BatchFileChange[];
+  /** Content-addressed JSON manifest blob digest when change count exceeds inline threshold. */
+  manifestBlob?: string;
+  /** Total file change count (available without loading manifestBlob). */
+  changeCount: number;
+  /** Newly created directories (canonical paths) to safely rmdir if empty on rollback. */
+  createdDirs?: string[];
   source: "tool" | "external";
   createdAt: number;
 }
@@ -103,6 +128,14 @@ export interface RollbackStateRecord {
   updatedAt: number;
 }
 
+export interface RollbackGapRecord {
+  version: 1;
+  seq: number;
+  reason: "disabled" | "bulk-cap";
+  detail: string;
+  createdAt: number;
+}
+
 export interface SessionEntry {
   id: string;
   type: string;
@@ -128,7 +161,7 @@ export type BranchContext = {
 };
 
 export type CheckpointContext = Pick<ExtensionCommandContext, "sessionManager" | "cwd" | "hasUI" | "ui">;
-export type PendingFile = { path: string; before: FileState; origin: "tool" | "bash" };
+export type PendingFile = { path: string; before: FileState; origin: "tool" | "bash"; missingDirs?: string[] };
 export type PendingRoot = { root: string; before: string; storeBase: string };
 
 export type ResolvedCheckpoint = Checkpoint & {

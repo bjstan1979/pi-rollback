@@ -12,6 +12,7 @@ import {
   readlinkSync,
   realpathSync,
   renameSync,
+  rmdirSync,
   rmSync,
   symlinkSync,
   utimesSync,
@@ -144,10 +145,89 @@ export function storeBlob(content: Buffer, blobRoot = defaultBlobRoot(), options
 interface StatMemo { dev: number; ino: number; size: number; mode: number; mtimeMs: number; ctimeMs: number; hashedAt: number; blob: string }
 const statMemo = new Map<string, StatMemo>();
 const STAT_MEMO_LIMIT = 65_536;
+const MANIFEST_MEMO_LIMIT = 256;
 const RACY_WINDOW_MS = 2_000;
+
+export interface ManifestFileChange {
+  path: string;
+  before: FileState;
+  after: FileState;
+}
+
+const manifestMemo = new Map<string, ManifestFileChange[]>();
 
 export function clearFileStateCache(): void {
   statMemo.clear();
+  manifestMemo.clear();
+}
+
+export function storeBatchManifest(
+  changes: readonly ManifestFileChange[],
+  blobRoot = defaultBlobRoot(),
+  options: { fsync?: boolean } = {},
+): string {
+  const payload = Buffer.from(JSON.stringify({ version: 1, changes }), "utf8");
+  const digest = storeBlob(payload, blobRoot, options);
+  const key = `${blobRoot}\0${digest}`;
+  if (manifestMemo.size >= MANIFEST_MEMO_LIMIT) {
+    const oldest = manifestMemo.keys().next().value;
+    if (oldest !== undefined) manifestMemo.delete(oldest);
+  }
+  manifestMemo.set(key, changes.map((c) => ({ path: c.path, before: c.before, after: c.after })));
+  return digest;
+}
+
+export function readBatchManifest(
+  manifestBlob: string,
+  blobRoot = defaultBlobRoot(),
+): ManifestFileChange[] {
+  const key = `${blobRoot}\0${manifestBlob}`;
+  const cached = manifestMemo.get(key);
+  if (cached) {
+    manifestMemo.delete(key);
+    manifestMemo.set(key, cached);
+    return cached;
+  }
+  const content = readFileSync(blobPath(manifestBlob, blobRoot));
+  if (createHash("sha256").update(content).digest("hex") !== manifestBlob) {
+    throw new Error(`Corrupt rollback batch manifest blob: ${manifestBlob}`);
+  }
+  const parsed = JSON.parse(content.toString("utf8")) as { version?: unknown; changes?: unknown };
+  if (parsed?.version !== 1 || !Array.isArray(parsed.changes)) {
+    throw new Error(`Invalid rollback batch manifest: ${manifestBlob}`);
+  }
+  const changes = parsed.changes as ManifestFileChange[];
+  if (manifestMemo.size >= MANIFEST_MEMO_LIMIT) {
+    const oldest = manifestMemo.keys().next().value;
+    if (oldest !== undefined) manifestMemo.delete(oldest);
+  }
+  manifestMemo.set(key, changes);
+  return changes;
+}
+
+/**
+ * Safely remove a directory ONLY if it is a real (non-symlink) empty directory.
+ * Non-empty directories, files, symlinks, and missing paths are untouched.
+ * Returns true if the directory was removed.
+ */
+export function removeEmptyDirSafe(dirPath: string): boolean {
+  let st: ReturnType<typeof lstatSync> | undefined;
+  try {
+    st = lstatSync(dirPath, { throwIfNoEntry: false });
+  } catch {
+    return false;
+  }
+  if (!st || !st.isDirectory() || st.isSymbolicLink()) return false;
+  try {
+    rmdirSync(dirPath);
+    return true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTEMPTY" || code === "EEXIST" || code === "EBUSY" || code === "ENOTDIR") {
+      return false;
+    }
+    return false;
+  }
 }
 
 /** Resolve existing symlinks so a write through cwd/link tracks the actual target. */

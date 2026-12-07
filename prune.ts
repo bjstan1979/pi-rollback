@@ -713,6 +713,7 @@ function sameActivity(a: ActivityRecord, b: ActivityRecord): boolean {
 const BLOB_SHARD_RE = /^[0-9a-f]{2}$/;
 const BLOB_REST_RE = /^[0-9a-f]{62}$/;
 const BLOB_JSON_RE = /"blob"\s*:\s*"([0-9a-f]{64})"/g;
+const MANIFEST_BLOB_JSON_RE = /"manifestBlob"\s*:\s*"([0-9a-f]{64})"/g;
 const SESSION_ID_FILE_RE = /_([0-9a-fA-F-]+)\.jsonl$/;
 const BLOB_INFLIGHT_GRACE_MS = 60 * 60 * 1_000;
 
@@ -726,6 +727,7 @@ function collectSessionProtectedBlobs(
   now: number,
   retentionMs: number,
   protectedBlobs: Set<string>,
+  manifestBlobs: Set<string>,
 ): void {
   const rootStat = tryLstat(sessionsDir);
   if (!rootStat || !rootStat.isDirectory() || rootStat.isSymbolicLink()) return;
@@ -745,15 +747,45 @@ function collectSessionProtectedBlobs(
       const isRecent = st.mtimeMs + retentionMs > now;
       if (!isLeased && !isRecent) continue;
       const text = readFileSync(full, "utf8");
-      if (!text.includes('"blob"')) continue;
-      BLOB_JSON_RE.lastIndex = 0;
-      let match: RegExpExecArray | null;
-      while ((match = BLOB_JSON_RE.exec(text)) !== null) {
-        protectedBlobs.add(match[1]!);
+      if (text.includes('"blob"')) {
+        BLOB_JSON_RE.lastIndex = 0;
+        let match: RegExpExecArray | null;
+        while ((match = BLOB_JSON_RE.exec(text)) !== null) {
+          protectedBlobs.add(match[1]!);
+        }
+      }
+      if (text.includes('"manifestBlob"')) {
+        MANIFEST_BLOB_JSON_RE.lastIndex = 0;
+        let match: RegExpExecArray | null;
+        while ((match = MANIFEST_BLOB_JSON_RE.exec(text)) !== null) {
+          protectedBlobs.add(match[1]!);
+          manifestBlobs.add(match[1]!);
+        }
       }
     }
   };
   walk(sessionsDir);
+}
+
+function expandManifestProtectedBlobs(
+  blobRoot: string,
+  manifestBlobs: ReadonlySet<string>,
+  protectedBlobs: Set<string>,
+): void {
+  for (const digest of manifestBlobs) {
+    const manifestPath = join(blobRoot, digest.slice(0, 2), digest.slice(2));
+    const st = tryLstat(manifestPath);
+    if (!st) continue;
+    if (!st.isFile() || st.isSymbolicLink()) {
+      throw new Error(`Unsafe rollback manifest blob: ${manifestPath}`);
+    }
+    const text = readFileSync(manifestPath, "utf8");
+    BLOB_JSON_RE.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = BLOB_JSON_RE.exec(text)) !== null) {
+      protectedBlobs.add(match[1]!);
+    }
+  }
 }
 
 function pruneBlobs(
@@ -774,9 +806,11 @@ function pruneBlobs(
   assertSafeLayoutRoot(blobRoot);
 
   const protectedBlobs = new Set<string>(options.protectedBlobs ?? []);
+  const manifestBlobs = new Set<string>();
   if (options.sessionsDir) {
     try {
-      collectSessionProtectedBlobs(resolve(options.sessionsDir), leased, now, options.config.retentionMs, protectedBlobs);
+      collectSessionProtectedBlobs(resolve(options.sessionsDir), leased, now, options.config.retentionMs, protectedBlobs, manifestBlobs);
+      expandManifestProtectedBlobs(blobRoot, manifestBlobs, protectedBlobs);
     } catch (error) {
       report.errors.push(`Could not scan session blob references (skipping blob GC): ${String(error)}`);
       return;

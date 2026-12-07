@@ -27,7 +27,7 @@ import {
   type PruneDependencies,
   type ProcessLiveness,
 } from "./prune.js";
-import { storeBlob } from "./journal.js";
+import { storeBatchManifest, storeBlob } from "./journal.js";
 
 const DAY = 24 * 60 * 60 * 1_000;
 const cleanup: string[] = [];
@@ -533,4 +533,57 @@ test("storeBlob refreshes mtime when reusing an existing blob older than 1 hour"
   assert.equal(reused, digest);
   const st = lstatSync(path);
   assert.ok(Date.now() - st.mtimeMs < 60_000, "reused blob mtime should be refreshed");
+});
+
+test("pruneSnapshots protects manifestBlob and all inner file blobs referenced inside recent sessions", () => {
+  const dir = root();
+  const layoutRoot = join(dir, "rollback-snapshots");
+  const blobRoot = join(layoutRoot, "blobs");
+  const sessionsDir = join(dir, "sessions");
+  mkdirSync(sessionsDir, { recursive: true });
+
+  const now = 1_800_000_000_000;
+  const oldSec = (now - 10 * DAY) / 1000;
+  const freshSec = (now - 5 * 60 * 1000) / 1000;
+
+  const innerBefore = storeBlob(Buffer.from("inner-before-payload"), blobRoot);
+  const innerAfter = storeBlob(Buffer.from("inner-after-payload"), blobRoot);
+  const orphanInner = storeBlob(Buffer.from("orphan-inner-payload"), blobRoot);
+  const manifestDigest = storeBatchManifest(
+    [{ path: "/tmp/a.txt", before: { kind: "file", blob: innerBefore, mode: 0o644 }, after: { kind: "file", blob: innerAfter, mode: 0o644 } }],
+    blobRoot,
+  );
+  const expiredManifest = storeBatchManifest(
+    [{ path: "/tmp/b.txt", before: { kind: "file", blob: orphanInner, mode: 0o644 }, after: { kind: "missing" } }],
+    blobRoot,
+  );
+
+  const blobFile = (d: string) => join(blobRoot, d.slice(0, 2), d.slice(2));
+  for (const d of [innerBefore, innerAfter, orphanInner, manifestDigest, expiredManifest]) {
+    utimesSync(blobFile(d), oldSec, oldSec);
+  }
+
+  // Recent session references ONLY manifestDigest (not innerBefore/innerAfter directly)
+  const recentSess = join(sessionsDir, "2026-12-08_batch-1.jsonl");
+  writeFileSync(
+    recentSess,
+    `${JSON.stringify({ type: "custom", customType: "pi-rollback-mutation", data: { version: 2, kind: "batch", seq: 1, manifestBlob: manifestDigest, changeCount: 1 } })}\n`,
+  );
+  utimesSync(recentSess, freshSec, freshSec);
+
+  const report = pruneSnapshots({
+    layoutRoot,
+    mode: "normal",
+    blobRoot,
+    sessionsDir,
+    config: { enabled: true, retentionMs: 7 * DAY, maxBytes: 0, intervalMs: 0, migrationGraceMs: 0 },
+    dependencies: { now: () => now },
+  });
+
+  assert.deepEqual(report.errors, []);
+  assert.equal(existsSync(blobFile(manifestDigest)), true, "manifest blob must be preserved");
+  assert.equal(existsSync(blobFile(innerBefore)), true, "inner before blob must be preserved via manifest expansion");
+  assert.equal(existsSync(blobFile(innerAfter)), true, "inner after blob must be preserved via manifest expansion");
+  assert.equal(existsSync(blobFile(expiredManifest)), false, "unreferenced expired manifest should be pruned");
+  assert.equal(existsSync(blobFile(orphanInner)), false, "unreferenced expired inner blob should be pruned");
 });

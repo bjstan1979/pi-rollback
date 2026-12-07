@@ -6,6 +6,7 @@ import { join } from "node:path";
 import {
   canUseOverlayForCwd,
   commitOverlay,
+  commitOverlayAsync,
   execInOverlay,
   isOverlaySupported,
   parseOverlayBackend,
@@ -787,4 +788,36 @@ test("commitOverlay applies mutations directly without writing blobs when maxFil
   assert.equal(existsSync(join(lower, "old")), false);
   assert.equal(readFileSync(join(lower, "new.txt"), "utf8"), "hello\n");
   assert.equal(existsSync(blobs), false);
+});
+
+test("commitOverlayAsync commits bulk files non-blockingly and records createdDirs accurately", async () => {
+  const base = mkdtempSync(join(tmpdir(), "pi-rb-ovl-async-"));
+  cleanup.push(base);
+  const lower = join(base, "lower");
+  const upper = join(base, "upper");
+  const blobs = join(base, "blobs");
+  mkdirSync(join(lower, "existing"), { recursive: true });
+  mkdirSync(join(upper, "existing"), { recursive: true });
+  mkdirSync(join(upper, "brand-new", "deep"), { recursive: true });
+  mkdirSync(join(upper, "empty-only", "sub"), { recursive: true });
+
+  writeFileSync(join(lower, "existing", "old.txt"), "before\n");
+  writeFileSync(join(upper, "existing", "old.txt"), "after\n");
+  for (let i = 0; i < 45; i += 1) {
+    writeFileSync(join(upper, "brand-new", "deep", `item-${i}.txt`), `val-${i}\n`);
+  }
+
+  const res = await commitOverlayAsync(lower, upper, [], blobs);
+  assert.equal(res.skippedBulk, undefined);
+  assert.equal(res.changes.length, 46);
+  assert.equal(readFileSync(join(lower, "existing", "old.txt"), "utf8"), "after\n");
+  assert.equal(readFileSync(join(lower, "brand-new", "deep", "item-44.txt"), "utf8"), "val-44\n");
+  assert.equal(existsSync(join(lower, "empty-only", "sub")), true);
+
+  const canonLower = realpathSync(lower);
+  assert.equal(res.createdDirs.includes(join(canonLower, "existing")), false, "pre-existing dir must not be in createdDirs");
+  assert.equal(res.createdDirs.includes(join(canonLower, "brand-new")), true);
+  assert.equal(res.createdDirs.includes(join(canonLower, "brand-new", "deep")), true);
+  assert.equal(res.createdDirs.includes(join(canonLower, "empty-only")), true);
+  assert.equal(res.createdDirs.includes(join(canonLower, "empty-only", "sub")), true);
 });

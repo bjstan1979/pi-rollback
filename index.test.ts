@@ -30,7 +30,7 @@ import {
   type FileState,
 } from "./journal.js";
 import { currentSeq, mutations, parseRollbackControlCommand, parseRollbackPickerRequest } from "./targets.js";
-import { buildRollbackPickerItems, filterRollbackPickerItems, truncateAnsi } from "./picker.js";
+import { buildRollbackPickerItems, buildRollbackPreview, filterRollbackPickerItems, truncateAnsi } from "./picker.js";
 
 const cleanup: string[] = [];
 const testLayouts = new Map<string, string>();
@@ -2063,17 +2063,26 @@ test("regression: currentSeq scans without sorting and bulk overlay mutations ap
 
       assert.equal(existsSync(bulkDir), false);
       assert.ok(branchCalls <= 5, `expected O(1) getBranch scans during bulk overlay commit, got ${branchCalls}`);
-      const recordedSeqs = run.entries
+      const recordedMutations = run.entries
         .filter((entry) => entry.customType === "pi-rollback-mutation")
-        .map((entry) => entry.data.seq as number);
-      assert.equal(recordedSeqs.length, total);
-      assert.equal(recordedSeqs[0], 1);
-      assert.equal(recordedSeqs.at(-1), total);
+        .map((entry) => entry.data as { kind: string; seq: number; changeCount?: number; manifestBlob?: string; changes?: unknown[] });
+      // 400 files are compacted into a single manifest-backed BatchMutation entry.
+      assert.equal(recordedMutations.length, 1);
+      assert.equal(recordedMutations[0]!.kind, "batch");
+      assert.equal(recordedMutations[0]!.seq, 1);
+      assert.equal(recordedMutations[0]!.changeCount, total);
+      assert.match(recordedMutations[0]!.manifestBlob ?? "", /^[0-9a-f]{64}$/);
+      assert.equal(recordedMutations[0]!.changes, undefined);
 
       await run.handlers.turn_end!({ turnIndex: 0 }, run.ctx);
       await run.commands.rollback!('{"turnCount":1}', run.ctx);
       assert.equal(readFileSync(join(bulkDir, "f-0.txt"), "utf8"), "payload-0\n");
       assert.equal(readFileSync(join(bulkDir, `f-${total - 1}.txt`), "utf8"), `payload-${total - 1}\n`);
+
+      // Redo replays the manifest-backed batch cleanly in forward order.
+      await run.commands.redo!("", run.ctx);
+      assert.equal(existsSync(join(bulkDir, "f-0.txt")), false);
+      assert.equal(existsSync(join(bulkDir, `f-${total - 1}.txt`)), false);
     }
   }
 });
@@ -2350,4 +2359,155 @@ test("regression: bash hint for missing path later created as a directory skips 
     `expected no warning for bash-created directory, got: ${JSON.stringify(run.notifications)}`,
   );
   assert.equal(run.entries.filter((e) => e.customType === "pi-rollback-mutation").length, 0);
+});
+
+test("picker preview shows net file changes (+/-/~) and warns on disabled and bulk-cap untracked gaps", async () => {
+  const cwd = mkdtempSync(join(tmpdir(), "pi-rb-preview-"));
+  cleanup.push(cwd);
+  const keepFile = join(cwd, "keep.txt");
+  const delFile = join(cwd, "deleted.txt");
+  const newFile = join(cwd, "added.txt");
+  writeFileSync(keepFile, "v1\n");
+  writeFileSync(delFile, "will-delete\n");
+
+  const run = harness(cwd, { overlayBash: false, guardDestructive: false });
+  run.pushUser("第一轮：改文件和删文件");
+  await run.handlers.agent_start!({}, run.ctx);
+  await run.handlers.turn_start!({ turnIndex: 0 }, run.ctx);
+  await run.commands.checkpoint!("before-all", run.ctx);
+
+  // Modify keep.txt, create added.txt, delete deleted.txt (tracked via write/edit/external)
+  await run.handlers.tool_call!({ toolName: "edit", input: { path: "keep.txt" } }, run.ctx);
+  writeFileSync(keepFile, "v2\n");
+  await run.handlers.tool_call!({ toolName: "write", input: { path: "added.txt" } }, run.ctx);
+  writeFileSync(newFile, "brand-new\n");
+  await run.handlers.tool_call!({ toolName: "edit", input: { path: "deleted.txt" } }, run.ctx);
+  rmSync(delFile);
+  await run.handlers.turn_end!({ turnIndex: 0 }, run.ctx);
+
+  // Pause tracking, mutate a file while disabled -> records disabled gap
+  await run.commands.rollback!("disable", run.ctx);
+  await run.handlers.tool_call!({ toolName: "write", input: { path: "untracked.txt" } }, run.ctx);
+  writeFileSync(join(cwd, "untracked.txt"), "gap\n");
+  await run.commands.rollback!("enable", run.ctx);
+
+  // Second run AFTER re-enabling -> rolling back to this checkpoint does NOT cross the gap
+  run.pushUser("第二轮：启用后继续编辑");
+  await run.handlers.agent_start!({}, run.ctx);
+  await run.handlers.turn_start!({ turnIndex: 0 }, run.ctx);
+  await run.commands.checkpoint!("after-gap", run.ctx);
+  await run.handlers.tool_call!({ toolName: "edit", input: { path: "keep.txt" } }, run.ctx);
+  writeFileSync(keepFile, "v3\n");
+  await run.handlers.turn_end!({ turnIndex: 0 }, run.ctx);
+
+  const blobRoot = testLayout("blobs");
+  const items = buildRollbackPickerItems(run.ctx as any, Date.now(), blobRoot);
+  const beforeAll = items.find((i) => i.kind === "checkpoint" && i.title === "before-all")!;
+  const afterGap = items.find((i) => i.kind === "checkpoint" && i.title === "after-gap")!;
+  assert.ok(beforeAll && afterGap);
+  assert.equal(beforeAll.gapsCrossed, 1, "checkpoint before disabled period must report 1 gap");
+  assert.equal(afterGap.gapsCrossed, 0, "checkpoint after re-enable must report 0 gaps");
+
+  // Render via ctx.ui.custom and inspect preview lines for both items
+  let renderedAfterGap: string[] = [];
+  let renderedBeforeAll: string[] = [];
+  (run.ctx.ui as any).custom = async (factory: any) => {
+    return await new Promise((resolveDone) => {
+      const tui = { terminal: { rows: 30 }, requestRender() {} };
+      const theme = { fg: (_c: string, s: string) => s, bg: (_c: string, s: string) => s, bold: (s: string) => s };
+      const keybindings = {
+        matches(data: string, id: string) {
+          return (data === "\x1b[A" && id === "tui.select.up")
+            || (data === "\x1b[B" && id === "tui.select.down")
+            || (data === "\r" && id === "tui.select.confirm")
+            || (data === "\x1b" && id === "tui.select.cancel");
+        },
+      };
+      const component = factory(tui, theme, keybindings, resolveDone);
+      // Initially on newest item (`after-gap`), preview shows ~ keep.txt and no gap warning
+      renderedAfterGap = component.render(100);
+      // Move up to `before-all` (in default filter: user1, before-all, user2, after-gap)
+      component.handleInput("\x1b[A");
+      component.handleInput("\x1b[A");
+      renderedBeforeAll = component.render(100);
+      component.handleInput("\x1b");
+    });
+  };
+
+  await run.commands.rollback!("", run.ctx);
+
+  assert.ok(renderedAfterGap.some((l) => l.includes("~ keep.txt")), `expected ~ keep.txt in preview: ${renderedAfterGap.join("\n")}`);
+  assert.equal(renderedAfterGap.some((l) => l.includes("Crosses untracked gap")), false);
+
+  const beforeText = renderedBeforeAll.join("\n");
+  assert.ok(beforeText.includes("+ deleted.txt"), `expected + deleted.txt in preview: ${beforeText}`);
+  assert.ok(beforeText.includes("~ keep.txt"), `expected ~ keep.txt in preview: ${beforeText}`);
+  assert.ok(beforeText.includes("- added.txt"), `expected - added.txt in preview: ${beforeText}`);
+  assert.ok(beforeText.includes("Crosses untracked gap (rollback disabled)"), `expected gap warning in preview: ${beforeText}`);
+
+  // Direct buildRollbackPreview sanity check
+  const directPreview = buildRollbackPreview(
+    mutations(run.ctx as any),
+    [{ index: beforeAll.branchIndex + 1, data: { version: 1, seq: 1, reason: "bulk-cap", detail: "bulk bash (>5000 files)", createdAt: 0 } }],
+    beforeAll,
+    { blobRoot, cwd },
+  );
+  assert.equal(directPreview.restoredCount, 1);
+  assert.equal(directPreview.revertedCount, 1);
+  assert.equal(directPreview.deletedCount, 1);
+  assert.equal(directPreview.gaps.length, 1);
+  assert.equal(directPreview.gaps[0]!.reason, "bulk-cap");
+});
+
+test("rollback removes newly created empty directories cleanly and preserves non-empty directories, with redo recreation", async () => {
+  const cwd = mkdtempSync(join(tmpdir(), "pi-rb-emptydir-"));
+  cleanup.push(cwd);
+
+  // 1. write tool creates nested newdir/sub/file.txt -> rollback deletes file AND removes empty newdir/sub + newdir; redo recreates them
+  const run = harness(cwd, { overlayBash: true });
+  await run.handlers.agent_start!({}, run.ctx);
+  await run.handlers.turn_start!({ turnIndex: 0 }, run.ctx);
+  await run.commands.checkpoint!("clean", run.ctx);
+
+  const nestedFile = join(cwd, "newdir", "sub", "file.txt");
+  await run.handlers.tool_call!({ toolName: "write", input: { path: "newdir/sub/file.txt" } }, run.ctx);
+  mkdirSync(join(cwd, "newdir", "sub"), { recursive: true });
+  writeFileSync(nestedFile, "hello\n");
+  await run.handlers.turn_end!({ turnIndex: 0 }, run.ctx);
+
+  await run.commands.rollback!("clean", run.ctx);
+  assert.equal(existsSync(nestedFile), false);
+  assert.equal(existsSync(join(cwd, "newdir", "sub")), false);
+  assert.equal(existsSync(join(cwd, "newdir")), false);
+
+  await run.commands.redo!("", run.ctx);
+  assert.equal(readFileSync(nestedFile, "utf8"), "hello\n");
+
+  // 2. Non-empty directory guard: if user puts an untracked file inside newdir, rollback removes file.txt and empty sub/ but preserves newdir!
+  writeFileSync(join(cwd, "newdir", "keep-me.txt"), "precious\n");
+  await run.commands.rollback!("clean", run.ctx);
+  assert.equal(existsSync(nestedFile), false);
+  assert.equal(existsSync(join(cwd, "newdir", "sub")), false);
+  assert.equal(existsSync(join(cwd, "newdir")), true);
+  assert.equal(readFileSync(join(cwd, "newdir", "keep-me.txt"), "utf8"), "precious\n");
+
+  // 3. OverlayFS bash creating empty directories (`mkdir -p ovl-empty/a/b`) and nested files
+  if (process.platform === "linux" && run.toolDefs.bash) {
+    await run.handlers.turn_start!({ turnIndex: 1 }, run.ctx);
+    await run.commands.checkpoint!("before-ovl-dir", run.ctx);
+    await run.handlers.tool_call!({ toolName: "bash", input: { command: "mkdir -p ovl-empty/a/b ovl-files/x && echo ok > ovl-files/x/f.txt" } }, run.ctx);
+    await run.toolDefs.bash.execute("call-mkdir", { command: "mkdir -p ovl-empty/a/b ovl-files/x && echo ok > ovl-files/x/f.txt" }, undefined, undefined, run.ctx);
+    await run.handlers.turn_end!({ turnIndex: 1 }, run.ctx);
+
+    assert.equal(existsSync(join(cwd, "ovl-empty", "a", "b")), true);
+    assert.equal(readFileSync(join(cwd, "ovl-files", "x", "f.txt"), "utf8"), "ok\n");
+
+    await run.commands.rollback!("before-ovl-dir", run.ctx);
+    assert.equal(existsSync(join(cwd, "ovl-files")), false);
+    assert.equal(existsSync(join(cwd, "ovl-empty")), false);
+
+    await run.commands.redo!("", run.ctx);
+    assert.equal(existsSync(join(cwd, "ovl-empty", "a", "b")), true);
+    assert.equal(readFileSync(join(cwd, "ovl-files", "x", "f.txt"), "utf8"), "ok\n");
+  }
 });

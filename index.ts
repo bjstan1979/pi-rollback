@@ -1,5 +1,5 @@
-import { existsSync, lstatSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { existsSync, lstatSync, mkdirSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import * as piCodingAgent from "@earendil-works/pi-coding-agent";
 import { getAgentDir, type BashOperations, type ExtensionAPI, type ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
@@ -14,8 +14,10 @@ import {
   isHcomSandbox,
   isWithin,
   mutationPaths,
+  removeEmptyDirSafe,
   restoreFileState,
   sameFileState,
+  storeBatchManifest,
   verifyBlobIntegrity,
   verifyRestoreFileState,
 } from "./journal.js";
@@ -39,7 +41,7 @@ import {
 } from "./prune.js";
 import {
   canUseOverlayForCwd,
-  commitOverlay,
+  commitOverlayAsync,
   execInOverlay,
   parseOverlayBackend,
   parseOverlayEnabled,
@@ -50,6 +52,7 @@ import {
 import {
   CHECKPOINT_TYPE,
   CONTEXT_MESSAGE_TYPE,
+  GAP_TYPE,
   GENERATED_LABEL,
   MUTATION_TYPE,
   REDO_TYPE,
@@ -59,6 +62,8 @@ import {
   TURN_END_LABEL,
   VERSION,
   isRunStartLabel,
+  type BatchFileChange,
+  type BatchMutation,
   type BranchContext,
   type Checkpoint,
   type CheckpointContext,
@@ -69,6 +74,7 @@ import {
   type RedoRecord,
   type ResolvedCheckpoint,
   type RollbackArgs,
+  type RollbackGapRecord,
   type RollbackResult,
   type RollbackStateRecord,
   type RootMutation,
@@ -96,6 +102,7 @@ import {
   activeRedo,
   checkpoints,
   compactTimestamp,
+  countMutationFiles,
   currentSeq,
   describeCheckpoint,
   fileEditFailureStreak,
@@ -105,6 +112,7 @@ import {
   parseRollbackArgs,
   parseRollbackControlCommand,
   parseRollbackPickerRequest,
+  resolveBatchChanges,
   resolveLabelQuery,
   resolvedCheckpoints,
   rollbackEnabledState,
@@ -168,7 +176,47 @@ async function saveCheckpoint(
 
 type AppliedState =
   | { kind: "file"; path: string; state: FileState }
-  | { kind: "root"; root: string; tree: string; storeBase: string };
+  | { kind: "root"; root: string; tree: string; storeBase: string }
+  | { kind: "mkdir"; path: string }
+  | { kind: "rmdir"; path: string };
+
+const BATCH_INLINE_LIMIT = 32;
+const GAP_MUTATING_TOOLS = new Set(["write", "edit", "ts_morph", "bash", "powershell"]);
+
+function ensureDirsForRedo(
+  dirs: readonly string[] | undefined,
+  sandboxed: boolean,
+  cwd: string,
+  applied: AppliedState[],
+): void {
+  if (!dirs?.length) return;
+  const sorted = [...new Set(dirs)].sort((a, b) => a.length - b.length);
+  for (const dir of sorted) {
+    if (sandboxed && !isWithin(cwd, dir, false)) continue;
+    let st: ReturnType<typeof lstatSync> | undefined;
+    try { st = lstatSync(dir, { throwIfNoEntry: false }); } catch {}
+    if (!st) {
+      mkdirSync(dir, { recursive: true });
+      applied.push({ kind: "rmdir", path: dir });
+    }
+  }
+}
+
+function pruneCreatedDirsForRollback(
+  dirs: readonly string[] | undefined,
+  sandboxed: boolean,
+  cwd: string,
+  applied: AppliedState[],
+): void {
+  if (!dirs?.length) return;
+  const sorted = [...new Set(dirs)].sort((a, b) => b.length - a.length);
+  for (const dir of sorted) {
+    if (sandboxed && !isWithin(cwd, dir, false)) continue;
+    if (removeEmptyDirSafe(dir)) {
+      applied.push({ kind: "mkdir", path: dir });
+    }
+  }
+}
 
 /**
  * Preflight mutations in their exact replay order. When an earlier root restore
@@ -184,16 +232,28 @@ function preflightFileMutations(
   blobRoot?: string,
 ): void {
   const priorRoots: string[] = [];
+  const checkFile = (path: string, state: FileState): void => {
+    if (sandboxed && !isWithin(cwd, path)) throw new Error(`Sandbox rollback refused external path: ${path}`);
+    if (priorRoots.some((root) => isWithin(root, path))) {
+      verifyBlobIntegrity(state, blobRoot);
+    } else {
+      verifyRestoreFileState(path, state, blobRoot);
+    }
+  };
   for (const mutation of selected) {
     if (mutation.kind === "root") {
       priorRoots.push(mutation.root);
       continue;
     }
-    if (sandboxed && !isWithin(cwd, mutation.path)) throw new Error(`Sandbox rollback refused external path: ${mutation.path}`);
-    if (priorRoots.some((root) => isWithin(root, mutation.path))) {
-      verifyBlobIntegrity(mutation[side], blobRoot);
+    if (mutation.kind === "file") {
+      checkFile(mutation.path, mutation[side]);
+      continue;
+    }
+    const changes = resolveBatchChanges(mutation, blobRoot);
+    if (side === "before") {
+      for (let i = changes.length - 1; i >= 0; i -= 1) checkFile(changes[i]!.path, changes[i]!.before);
     } else {
-      verifyRestoreFileState(mutation.path, mutation[side], blobRoot);
+      for (let i = 0; i < changes.length; i += 1) checkFile(changes[i]!.path, changes[i]!.after);
     }
   }
 }
@@ -206,17 +266,48 @@ async function applyMutation(
   cwd: string,
   blobRoot: string | undefined,
   extraStores: readonly string[],
+  applied: AppliedState[],
   ioOptions: { fsync?: boolean } = {},
-): Promise<{ files: number; undo?: AppliedState }> {
+): Promise<{ files: number }> {
   if (mutation.kind === "file") {
     if (sandboxed && !isWithin(cwd, mutation.path)) throw new Error(`Sandbox rollback refused external path: ${mutation.path}`);
+    if (side === "after") ensureDirsForRedo(mutation.createdDirs, sandboxed, cwd, applied);
     const undo: AppliedState = { kind: "file", path: mutation.path, state: captureFileState(mutation.path, blobRoot, ioOptions) };
     restoreFileState(mutation.path, mutation[side], blobRoot, ioOptions);
-    return { files: 1, undo };
+    applied.push(undo);
+    if (side === "before") pruneCreatedDirsForRollback(mutation.createdDirs, sandboxed, cwd, applied);
+    return { files: 1 };
+  }
+  if (mutation.kind === "batch") {
+    const changes = resolveBatchChanges(mutation, blobRoot);
+    let count = 0;
+    if (side === "after") {
+      ensureDirsForRedo(mutation.createdDirs, sandboxed, cwd, applied);
+      for (let i = 0; i < changes.length; i += 1) {
+        const ch = changes[i]!;
+        if (sandboxed && !isWithin(cwd, ch.path)) throw new Error(`Sandbox rollback refused external path: ${ch.path}`);
+        const undo: AppliedState = { kind: "file", path: ch.path, state: captureFileState(ch.path, blobRoot, ioOptions) };
+        restoreFileState(ch.path, ch.after, blobRoot, ioOptions);
+        applied.push(undo);
+        count += 1;
+      }
+    } else {
+      for (let i = changes.length - 1; i >= 0; i -= 1) {
+        const ch = changes[i]!;
+        if (sandboxed && !isWithin(cwd, ch.path)) throw new Error(`Sandbox rollback refused external path: ${ch.path}`);
+        const undo: AppliedState = { kind: "file", path: ch.path, state: captureFileState(ch.path, blobRoot, ioOptions) };
+        restoreFileState(ch.path, ch.before, blobRoot, ioOptions);
+        applied.push(undo);
+        count += 1;
+      }
+      pruneCreatedDirsForRollback(mutation.createdDirs, sandboxed, cwd, applied);
+    }
+    return { files: count };
   }
   if (sandboxed && resolve(mutation.root) !== resolve(cwd)) throw new Error(`Sandbox rollback refused external root: ${mutation.root}`);
   const restored = await restore(pi, mutation.root, mutation[side], mutation.storeBase, extraStores);
-  return { files: restored.files, undo: { kind: "root", root: mutation.root, tree: restored.before, storeBase: mutation.storeBase } };
+  applied.push({ kind: "root", root: mutation.root, tree: restored.before, storeBase: mutation.storeBase });
+  return { files: restored.files };
 }
 
 async function undoApplied(
@@ -230,10 +321,12 @@ async function undoApplied(
   for (const state of [...applied].reverse()) {
     try {
       if (state.kind === "file") restoreFileState(state.path, state.state, blobRoot);
+      else if (state.kind === "mkdir") mkdirSync(state.path, { recursive: true });
+      else if (state.kind === "rmdir") removeEmptyDirSafe(state.path);
       else await restore(pi, state.root, state.tree, state.storeBase, extraStores);
     } catch (error) {
       failures += 1;
-      onError(`Rollback recovery could not restore ${state.kind === "file" ? state.path : state.root}: ${String(error)}`);
+      onError(`Rollback recovery could not restore ${state.kind === "root" ? state.root : state.path}: ${String(error)}`);
     }
   }
   return failures;
@@ -265,6 +358,10 @@ async function captureRedoGuards(
   for (const mutation of selected) {
     if (mutation.kind === "file") {
       if (!files.has(mutation.path)) files.set(mutation.path, captureFileState(mutation.path, blobRoot));
+    } else if (mutation.kind === "batch") {
+      for (const ch of resolveBatchChanges(mutation, blobRoot)) {
+        if (!files.has(ch.path)) files.set(ch.path, captureFileState(ch.path, blobRoot));
+      }
     } else {
       const key = `${resolve(mutation.root)}\0${resolve(mutation.storeBase)}`;
       if (!roots.has(key)) {
@@ -341,6 +438,7 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
   let agentRun = 0;
   let currentTurnIndex = 0;
   let rollbackDisabled = false;
+  let disabledGapRecorded = false;
   let activeNavOp: "rollback" | "redo" | undefined;
   let pendingToolRollback: { targetLabel: string; targetEntryId: string; run: number } | undefined;
   let guardedTurn: string | undefined;
@@ -466,7 +564,8 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
 
   type PendingMutationRecord =
     | Omit<FileMutation, "version" | "seq" | "createdAt">
-    | Omit<RootMutation, "version" | "seq" | "createdAt">;
+    | Omit<RootMutation, "version" | "seq" | "createdAt">
+    | Omit<BatchMutation, "version" | "seq" | "createdAt">;
 
   const appendMutationRecords = (
     ctx: CheckpointContext,
@@ -475,23 +574,87 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
     if (!records.length) return [];
     let seq = currentSeq(ctx);
     const createdAt = Date.now();
-    let hasFileMutation = false;
+    let hasFileOrBatch = false;
     const appended: Mutation[] = [];
     for (const mutation of records) {
       seq += 1;
       const entry = { ...mutation, version: VERSION, seq, createdAt } as Mutation;
       pi.appendEntry(MUTATION_TYPE, entry);
-      if (entry.kind === "file") hasFileMutation = true;
+      if (entry.kind === "file" || entry.kind === "batch") hasFileOrBatch = true;
       appended.push(entry);
     }
-    if (hasFileMutation) touchSessionActivityIfPresent(ctx);
+    if (hasFileOrBatch) touchSessionActivityIfPresent(ctx);
     return appended;
+  };
+
+  /**
+   * Append 1+ file changes and/or newly created directories compactly:
+   * - Single file: classic `kind: "file"` entry (with optional `createdDirs`).
+   * - 2..32 files (or dir-only): single `kind: "batch"` entry with inline `changes`.
+   * - > 32 files: single `kind: "batch"` entry backed by a content-addressed manifest blob
+   *   so bulk commits append O(1) bytes to the session JSONL.
+   */
+  const appendFileBatch = (
+    ctx: CheckpointContext,
+    changes: readonly BatchFileChange[],
+    createdDirs: readonly string[],
+    source: "tool" | "external",
+  ): Mutation[] => {
+    const dirs = [...new Set(createdDirs)].sort((a, b) => a.length - b.length);
+    if (!changes.length && !dirs.length) return [];
+    if (changes.length === 1) {
+      const only = changes[0]!;
+      return appendMutationRecords(ctx, [{
+        kind: "file",
+        path: only.path,
+        before: only.before,
+        after: only.after,
+        ...(dirs.length ? { createdDirs: dirs } : {}),
+        source,
+      }]);
+    }
+    if (changes.length <= BATCH_INLINE_LIMIT) {
+      return appendMutationRecords(ctx, [{
+        kind: "batch",
+        changes: [...changes],
+        changeCount: changes.length,
+        ...(dirs.length ? { createdDirs: dirs } : {}),
+        source,
+      }]);
+    }
+    const manifestBlob = storeBatchManifest(changes, options.blobRoot, { fsync: false });
+    return appendMutationRecords(ctx, [{
+      kind: "batch",
+      manifestBlob,
+      changeCount: changes.length,
+      ...(dirs.length ? { createdDirs: dirs } : {}),
+      source,
+    }]);
+  };
+
+  const recordGap = (ctx: CheckpointContext, reason: "disabled" | "bulk-cap", detail: string): void => {
+    pi.appendEntry(GAP_TYPE, {
+      version: 1,
+      seq: currentSeq(ctx),
+      reason,
+      detail,
+      createdAt: Date.now(),
+    } satisfies RollbackGapRecord);
   };
 
   const collectActiveSessionBlobs = (ctx: CheckpointContext): Set<string> => {
     const blobs = new Set<string>();
     const addState = (state: FileState | undefined): void => {
       if (state?.kind === "file" && typeof state.blob === "string") blobs.add(state.blob);
+    };
+    const addBatch = (batch: Partial<BatchMutation>): void => {
+      if (typeof batch.manifestBlob === "string") blobs.add(batch.manifestBlob);
+      try {
+        for (const ch of resolveBatchChanges(batch as BatchMutation, options.blobRoot)) {
+          addState(ch.before);
+          addState(ch.after);
+        }
+      } catch {}
     };
     for (const item of pendingFiles.values()) addState(item.before);
     const entries = typeof ctx.sessionManager.getEntries === "function"
@@ -500,10 +663,12 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
     for (const entry of entries) {
       if (entry.type !== "custom" || !entry.data || typeof entry.data !== "object") continue;
       if (entry.customType === MUTATION_TYPE) {
-        const mutation = entry.data as Partial<FileMutation>;
+        const mutation = entry.data as Partial<Mutation>;
         if (mutation.kind === "file") {
           addState(mutation.before);
           addState(mutation.after);
+        } else if (mutation.kind === "batch") {
+          addBatch(mutation);
         }
       } else if (entry.customType === REDO_TYPE) {
         const redo = entry.data as Partial<RedoRecord>;
@@ -512,6 +677,8 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
           if (mutation.kind === "file") {
             addState(mutation.before);
             addState(mutation.after);
+          } else if (mutation.kind === "batch") {
+            addBatch(mutation);
           }
         }
       }
@@ -562,7 +729,8 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
   };
 
   const flushPendingFiles = (ctx: CheckpointContext, onlyOrigin?: "tool" | "bash"): void => {
-    const batch: PendingMutationRecord[] = [];
+    const changes: BatchFileChange[] = [];
+    const createdDirs: string[] = [];
     for (const [key, item] of [...pendingFiles.entries()]) {
       if (onlyOrigin && item.origin !== onlyOrigin) continue;
       pendingFiles.delete(key);
@@ -574,12 +742,21 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
       }
       try {
         const after = captureFileState(item.path, options.blobRoot);
-        if (!sameFileState(item.before, after)) batch.push({ kind: "file", path: item.path, before: item.before, after, source: "tool" });
+        if (!sameFileState(item.before, after)) {
+          changes.push({ path: item.path, before: item.before, after });
+          if (item.missingDirs?.length && after.kind !== "missing") {
+            for (const dir of item.missingDirs) {
+              let dst: ReturnType<typeof lstatSync> | undefined;
+              try { dst = lstatSync(dir, { throwIfNoEntry: false }); } catch {}
+              if (dst && dst.isDirectory() && !dst.isSymbolicLink()) createdDirs.push(dir);
+            }
+          }
+        }
       } catch (error) {
         notify(ctx, `Rollback could not record ${item.path}: ${String(error)}`);
       }
     }
-    appendMutationRecords(ctx, batch);
+    appendFileBatch(ctx, changes, createdDirs, "tool");
   };
 
   const flushPending = async (ctx: CheckpointContext): Promise<void> => {
@@ -625,20 +802,28 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
     if (sandboxed) return;
     const latestFiles = new Map<string, FileState>();
     for (const item of mutations(ctx)) {
-      if (item.kind === "file") latestFiles.set(item.path, item.after);
+      if (item.kind === "file") {
+        latestFiles.set(item.path, item.after);
+      } else if (item.kind === "batch") {
+        try {
+          for (const ch of resolveBatchChanges(item, options.blobRoot)) {
+            latestFiles.set(ch.path, ch.after);
+          }
+        } catch {}
+      }
     }
     const skipMissing = !full && latestFiles.size > EXTERNAL_MISSING_SKIP_THRESHOLD;
-    const batch: PendingMutationRecord[] = [];
+    const changes: BatchFileChange[] = [];
     for (const [path, before] of latestFiles) {
       if (skipMissing && before.kind === "missing") continue;
       try {
         const after = captureFileState(path, options.blobRoot);
-        if (!sameFileState(before, after)) batch.push({ kind: "file", path, before, after, source: "external" });
+        if (!sameFileState(before, after)) changes.push({ path, before, after });
       } catch (error) {
         notify(ctx, `Rollback could not inspect ${path}: ${String(error)}`);
       }
     }
-    appendMutationRecords(ctx, batch);
+    appendFileBatch(ctx, changes, [], "external");
   };
 
   pi.on("tool_call", async (event, ctx) => {
@@ -649,14 +834,38 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
         reason: `A rollback to "${pendingToolRollback.targetLabel}" is already queued and waiting for this response to finish. Do NOT call any more tools — end your response now so the rollback executes immediately.`,
       };
     }
-    if (rollbackDisabled) return;
+    if (rollbackDisabled) {
+      if (!disabledGapRecorded && GAP_MUTATING_TOOLS.has(event.toolName)) {
+        disabledGapRecorded = true;
+        try {
+          recordGap(ctx, "disabled", "rollback disabled");
+        } catch {}
+      }
+      return;
+    }
     try {
       // Inside the try: a lease error (e.g. a concurrent prune holding the lock)
       // must degrade to a warning, never escape the hook and block the tool.
       protectCurrent(ctx);
       if (sandboxed) return;
+      const canonicalCwdForTool = existsSync(ctx.cwd) ? canonicalMutationPath(ctx.cwd, ctx.cwd) : resolve(ctx.cwd);
       for (const path of mutationPaths(event.toolName, event.input, ctx.cwd, false)) {
-        if (!pendingFiles.has(path)) pendingFiles.set(path, { path, before: captureFileState(path, options.blobRoot), origin: "tool" });
+        if (!pendingFiles.has(path)) {
+          const before = captureFileState(path, options.blobRoot);
+          let missingDirs: string[] | undefined;
+          if (before.kind === "missing") {
+            const dirs: string[] = [];
+            let cur = dirname(path);
+            while (cur && cur !== canonicalCwdForTool && isWithin(canonicalCwdForTool, cur, false) && !existsSync(cur)) {
+              dirs.push(cur);
+              const parent = dirname(cur);
+              if (parent === cur) break;
+              cur = parent;
+            }
+            if (dirs.length) missingDirs = dirs.reverse();
+          }
+          pendingFiles.set(path, { path, before, origin: "tool", ...(missingDirs ? { missingDirs } : {}) });
+        }
       }
       const isShell = event.toolName === "bash" || event.toolName === "powershell";
       if (!isShell) return;
@@ -731,6 +940,7 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
     referencedMemo = undefined;
     agentRun = 0;
     rollbackDisabled = false;
+    disabledGapRecorded = false;
     activeNavOp = undefined;
     pendingToolRollback = undefined;
     emittedResultKeys.clear();
@@ -935,12 +1145,11 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
         };
       } else {
         preflightFileMutations(selected, "before", sandboxed, ctx.cwd, options.blobRoot);
-        const restoreIo = { fsync: selected.length <= 32 };
+        const restoreIo = { fsync: countMutationFiles(selected) <= 32 };
         try {
           for (const mutation of selected) {
-            const outcome = await applyMutation(pi, mutation, "before", sandboxed, ctx.cwd, options.blobRoot, extraStores, restoreIo);
+            const outcome = await applyMutation(pi, mutation, "before", sandboxed, ctx.cwd, options.blobRoot, extraStores, applied, restoreIo);
             files += outcome.files;
-            if (outcome.undo) applied.push(outcome.undo);
           }
           redo = {
             version: 1,
@@ -993,6 +1202,7 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
         notify(ctx, `Rollback succeeded, but redo could not be recorded: ${String(error)}`);
       }
       rollbackDisabled = !rollbackEnabledState(ctx);
+      disabledGapRecorded = false;
       syncRollbackUiStatus(ctx);
       refreshNamedLabels(ctx);
       if (args.continuePrompt?.trim()) {
@@ -1054,12 +1264,11 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
         await assertRedoGuards(pi, redo, options.blobRoot, extraStores);
         preflightFileMutations(redo.mutations ?? [], "after", sandboxed, ctx.cwd, options.blobRoot);
         const redoMutations = redo.mutations ?? [];
-        const redoIo = { fsync: redoMutations.length <= 32 };
+        const redoIo = { fsync: countMutationFiles(redoMutations) <= 32 };
         try {
           for (const mutation of redoMutations) {
-            const outcome = await applyMutation(pi, mutation, "after", sandboxed, ctx.cwd, options.blobRoot, extraStores, redoIo);
+            const outcome = await applyMutation(pi, mutation, "after", sandboxed, ctx.cwd, options.blobRoot, extraStores, applied, redoIo);
             files += outcome.files;
-            if (outcome.undo) applied.push(outcome.undo);
           }
         } catch (error) {
           await undoApplied(pi, applied, options.blobRoot, extraStores, (message) => notify(ctx, message));
@@ -1081,6 +1290,7 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
       const restoredResult = latestRollbackResult(activeEntries(ctx));
       if (restoredResult) emittedResultKeys.add(resultKey(restoredResult.entryId, restoredResult.data));
       rollbackDisabled = !rollbackEnabledState(ctx);
+      disabledGapRecorded = false;
       syncRollbackUiStatus(ctx);
       refreshNamedLabels(ctx);
       if (ctx.hasUI) ctx.ui.notify(`Redid ${files} file(s) and restored checkpoint branch ${redo.targetLabel}`, "info");
@@ -1199,6 +1409,7 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
           pendingFiles.clear();
           pendingRoots.clear();
           rollbackDisabled = true;
+          disabledGapRecorded = false;
           pi.appendEntry(STATE_TYPE, { version: 1, enabled: false, updatedAt: Date.now() } satisfies RollbackStateRecord);
           syncRollbackUiStatus(ctx);
           if (ctx.hasUI) {
@@ -1213,6 +1424,7 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
             return;
           }
           rollbackDisabled = false;
+          disabledGapRecorded = false;
           pi.appendEntry(STATE_TYPE, { version: 1, enabled: true, updatedAt: Date.now() } satisfies RollbackStateRecord);
           syncRollbackUiStatus(ctx);
           if (ctx.hasUI) ctx.ui.notify("Rollback tracking re-enabled for this session.", "info");
@@ -1243,6 +1455,8 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
           const picked = await openRollbackPicker(ctx, {
             initialFilter: pickerRequest.filter,
             continuePrompt: pickerRequest.continuePrompt,
+            blobRoot: options.blobRoot,
+            cwd: ctx.cwd,
           });
           if (!picked) {
             ctx.ui.notify("Rollback cancelled", "info");
@@ -1430,7 +1644,7 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
               const canonicalCwd = canonicalMutationPath(execCwd, execCwd);
               pendingRoots.delete(resolvedCwd);
               pendingRoots.delete(canonicalCwd);
-              const { changes, touchedPaths, skippedBulk } = commitOverlay(
+              const { changes, touchedPaths, createdDirs, skippedBulk } = await commitOverlayAsync(
                 canonicalCwd,
                 ovl.upperDir,
                 ovl.deletedRelPaths,
@@ -1445,18 +1659,13 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
                 const limitText = skippedBulk.reason === "files"
                   ? `>${skippedBulk.limit} files`
                   : `>${Math.round(skippedBulk.limit / (1024 * 1024))} MiB`;
+                recordGap(ctx, "bulk-cap", `bulk bash (${limitText})`);
                 notify(
                   ctx,
                   `Rollback skipped journaling bulk bash command (${limitText}): changes were applied to disk without blob backups. Use /rollback disable for intentional bulk cleanup, or adjust PI_ROLLBACK_MAX_OVERLAY_FILES / PI_ROLLBACK_MAX_OVERLAY_BYTES.`,
                 );
               } else {
-                appendMutationRecords(ctx, changes.map((change) => ({
-                  kind: "file" as const,
-                  path: change.path,
-                  before: change.before,
-                  after: change.after,
-                  source: "tool" as const,
-                })));
+                appendFileBatch(ctx, changes, createdDirs, "tool");
               }
               return { exitCode: ovl.exitCode };
             } finally {

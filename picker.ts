@@ -1,18 +1,25 @@
+import { isAbsolute, relative, resolve } from "node:path";
 import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
+import { sameFileState, type FileState } from "./journal.js";
 import {
   activeEntries,
   describeCheckpoint,
   mutations,
   relativeTime,
+  resolveBatchChanges,
   resolvedCheckpoints,
+  rollbackGaps,
 } from "./targets.js";
 import {
   AUTO_TURN_LABEL,
   RUN_START_LABEL,
   TURN_END_LABEL,
   isRunStartLabel,
+  type BatchFileChange,
   type BranchContext,
+  type Mutation,
   type RollbackArgs,
+  type RollbackGapRecord,
   type SessionEntry,
 } from "./types.js";
 
@@ -28,11 +35,32 @@ export interface RollbackPickerItem {
   title: string;
   detail?: string;
   filesAffected: number;
+  /** Exact entry index in active branch (used for causal gap-crossing detection). */
+  branchIndex: number;
+  /** Number of untracked gap entries (disabled period or bulk-cap skip) after this point. */
+  gapsCrossed: number;
   isCurrent?: boolean;
   args: Pick<RollbackArgs, "targetEntryId">;
   /** Plain fallback text used when ctx.ui.select is used instead of ctx.ui.custom. */
   fallbackDisplay: string;
   searchable: string;
+}
+
+export interface PreviewFileChange {
+  /** Rollback action on disk: `+` restore deleted file, `~` revert modified file, `-` delete created file. */
+  op: "+" | "~" | "-";
+  path: string;
+  displayPath: string;
+}
+
+export interface RollbackPickerPreview {
+  files: PreviewFileChange[];
+  restoredCount: number;
+  revertedCount: number;
+  deletedCount: number;
+  createdDirs: string[];
+  roots: string[];
+  gaps: RollbackGapRecord[];
 }
 
 const FILTER_ORDER: readonly PickerFilterMode[] = ["default", "messages", "checkpoints", "steps"];
@@ -96,15 +124,116 @@ function extractDestructiveCommand(entry: SessionEntry | undefined): string {
   return "";
 }
 
+function formatPreviewPath(absPath: string, cwd?: string): string {
+  if (cwd) {
+    const rel = relative(resolve(cwd), absPath);
+    if (rel && !rel.startsWith("..") && !isAbsolute(rel)) return rel.replaceAll("\\", "/");
+  }
+  return absPath;
+}
+
+/**
+ * Compute the net disk changes and untracked gaps crossed if rolling back to `item`.
+ * Lazily invoked for the currently highlighted picker row and memoized per entry.
+ */
+export function buildRollbackPreview(
+  allMutations: readonly Mutation[],
+  allGaps: ReadonlyArray<{ index: number; data: RollbackGapRecord }>,
+  item: Pick<RollbackPickerItem, "seq" | "branchIndex">,
+  options: { blobRoot?: string; cwd?: string } = {},
+): RollbackPickerPreview {
+  const fileSpan = new Map<string, { firstBefore: FileState; lastAfter: FileState }>();
+  const createdDirs = new Set<string>();
+  const roots = new Set<string>();
+
+  const recordFile = (path: string, before: FileState, after: FileState): void => {
+    const existing = fileSpan.get(path);
+    if (!existing) fileSpan.set(path, { firstBefore: before, lastAfter: after });
+    else existing.lastAfter = after;
+  };
+
+  for (const m of allMutations) {
+    if (m.seq <= item.seq) continue;
+    if (m.kind === "file") {
+      recordFile(m.path, m.before, m.after);
+      for (const dir of m.createdDirs ?? []) createdDirs.add(dir);
+    } else if (m.kind === "batch") {
+      let changes: BatchFileChange[];
+      try {
+        changes = resolveBatchChanges(m, options.blobRoot);
+      } catch {
+        changes = [];
+      }
+      for (const ch of changes) recordFile(ch.path, ch.before, ch.after);
+      for (const dir of m.createdDirs ?? []) createdDirs.add(dir);
+    } else if (m.kind === "root") {
+      roots.add(m.root);
+    }
+  }
+
+  const files: PreviewFileChange[] = [];
+  let restoredCount = 0;
+  let revertedCount = 0;
+  let deletedCount = 0;
+  for (const [path, span] of fileSpan) {
+    if (sameFileState(span.firstBefore, span.lastAfter)) continue;
+    let op: "+" | "~" | "-";
+    if (span.firstBefore.kind === "missing") {
+      op = "-";
+      deletedCount += 1;
+    } else if (span.lastAfter.kind === "missing") {
+      op = "+";
+      restoredCount += 1;
+    } else {
+      op = "~";
+      revertedCount += 1;
+    }
+    files.push({ op, path, displayPath: formatPreviewPath(path, options.cwd) });
+  }
+  files.sort((a, b) => a.displayPath.localeCompare(b.displayPath));
+
+  const gaps = allGaps
+    .filter((gap) => item.branchIndex >= 0 && gap.index > item.branchIndex)
+    .map((gap) => gap.data);
+
+  return {
+    files,
+    restoredCount,
+    revertedCount,
+    deletedCount,
+    createdDirs: [...createdDirs].map((dir) => formatPreviewPath(dir, options.cwd)).sort(),
+    roots: [...roots].map((root) => formatPreviewPath(root, options.cwd)).sort(),
+    gaps,
+  };
+}
+
 /**
  * Count how many distinct tracked files/roots mutated AFTER each checkpoint seq in O(M log M + C log M).
  */
-function buildAffectedFileCounter(ctx: BranchContext): (seq: number) => number {
+function buildAffectedFileCounter(allMutations: readonly Mutation[], blobRoot?: string): (seq: number) => number {
   const lastSeqByTarget = new Map<string, number>();
-  for (const item of mutations(ctx)) {
-    const key = item.kind === "file" ? `f:${item.path}` : `r:${item.root}`;
+  const touch = (key: string, seq: number): void => {
     const prev = lastSeqByTarget.get(key) ?? 0;
-    if (item.seq > prev) lastSeqByTarget.set(key, item.seq);
+    if (seq > prev) lastSeqByTarget.set(key, seq);
+  };
+  for (const item of allMutations) {
+    if (item.kind === "file") {
+      touch(`f:${item.path}`, item.seq);
+    } else if (item.kind === "batch") {
+      let changes: BatchFileChange[];
+      try {
+        changes = resolveBatchChanges(item, blobRoot);
+      } catch {
+        changes = [];
+      }
+      if (changes.length) {
+        for (const ch of changes) touch(`f:${ch.path}`, item.seq);
+      } else {
+        for (const dir of item.createdDirs ?? []) touch(`d:${dir}`, item.seq);
+      }
+    } else {
+      touch(`r:${item.root}`, item.seq);
+    }
   }
   const sortedMaxSeqs = [...lastSeqByTarget.values()].sort((a, b) => a - b);
   return (seq: number): number => {
@@ -125,7 +254,7 @@ function buildAffectedFileCounter(ctx: BranchContext): (seq: number) => number {
  * Resolves the user's actual message text even when `turn_start` checkpoint sits just before
  * the user message entry (Pi 1.8+ ordering).
  */
-export function buildRollbackPickerItems(ctx: BranchContext, now = Date.now()): RollbackPickerItem[] {
+export function buildRollbackPickerItems(ctx: BranchContext, now = Date.now(), blobRoot?: string): RollbackPickerItem[] {
   const entries = activeEntries(ctx);
   const indexById = new Map<string, number>();
   const entryById = new Map<string, SessionEntry>();
@@ -138,7 +267,11 @@ export function buildRollbackPickerItems(ctx: BranchContext, now = Date.now()): 
   const all = resolvedCheckpoints(ctx);
   if (!all.length) return [];
 
-  const countFilesAfter = buildAffectedFileCounter(ctx);
+  const allMutations = mutations(ctx);
+  const allGaps = rollbackGaps(ctx);
+  const countFilesAfter = buildAffectedFileCounter(allMutations, blobRoot);
+  const countGapsAfter = (branchIdx: number): number =>
+    branchIdx < 0 ? 0 : allGaps.filter((gap) => gap.index > branchIdx).length;
   const runStarts = all.filter((cp) => isRunStartLabel(cp.label));
   const latestRunNo = runStarts.length ? Number(RUN_START_LABEL.exec(runStarts.at(-1)!.label)![1]) : 0;
 
@@ -184,9 +317,12 @@ export function buildRollbackPickerItems(ctx: BranchContext, now = Date.now()): 
   const items: RollbackPickerItem[] = [];
   for (let i = 0; i < all.length; i += 1) {
     const cp = all[i]!;
+    const branchIndex = indexById.get(cp.resolvedEntryId) ?? indexById.get(cp.entryId) ?? -1;
     const filesAffected = countFilesAfter(cp.seq);
+    const gapsCrossed = countGapsAfter(branchIndex);
     const ago = relativeTime(cp.createdAt, now);
     const filesLabel = filesAffected > 0 ? `${filesAffected} file${filesAffected === 1 ? "" : "s"}` : "0 files";
+    const gapSuffix = gapsCrossed > 0 ? " · ⚠ untracked gap" : "";
 
     const runMatch = RUN_START_LABEL.exec(cp.label);
     if (runMatch) {
@@ -194,7 +330,7 @@ export function buildRollbackPickerItems(ctx: BranchContext, now = Date.now()): 
       const userText = findUserTextForRunStart(i);
       const isCurrent = runNo === latestRunNo;
       const title = userText || `message #${runNo}`;
-      const suffix = `${ago} · ${filesLabel}${isCurrent ? " · current" : ""}`;
+      const suffix = `${ago} · ${filesLabel}${gapSuffix}${isCurrent ? " · current" : ""}`;
       items.push({
         resolvedEntryId: cp.resolvedEntryId,
         entryId: cp.entryId,
@@ -204,6 +340,8 @@ export function buildRollbackPickerItems(ctx: BranchContext, now = Date.now()): 
         kind: "message",
         title,
         filesAffected,
+        branchIndex,
+        gapsCrossed,
         isCurrent,
         args: { targetEntryId: cp.resolvedEntryId },
         fallbackDisplay: `user: ${title} · ${suffix}`,
@@ -224,8 +362,10 @@ export function buildRollbackPickerItems(ctx: BranchContext, now = Date.now()): 
         kind: "guard",
         title,
         filesAffected,
+        branchIndex,
+        gapsCrossed,
         args: { targetEntryId: cp.resolvedEntryId },
-        fallbackDisplay: `! ${title} · ${ago} · ${filesLabel}`,
+        fallbackDisplay: `! ${title} · ${ago} · ${filesLabel}${gapSuffix}`,
         searchable: `${title} ${cp.label} destructive guard`.toLowerCase(),
       });
       continue;
@@ -243,8 +383,10 @@ export function buildRollbackPickerItems(ctx: BranchContext, now = Date.now()): 
         kind: "step",
         title,
         filesAffected,
+        branchIndex,
+        gapsCrossed,
         args: { targetEntryId: cp.resolvedEntryId },
-        fallbackDisplay: `step: ${title} · ${ago} · ${filesLabel}`,
+        fallbackDisplay: `step: ${title} · ${ago} · ${filesLabel}${gapSuffix}`,
         searchable: `${title} ${cp.label} step turn`.toLowerCase(),
       });
       continue;
@@ -261,8 +403,10 @@ export function buildRollbackPickerItems(ctx: BranchContext, now = Date.now()): 
       kind: "checkpoint",
       title: cp.label,
       filesAffected,
+      branchIndex,
+      gapsCrossed,
       args: { targetEntryId: cp.resolvedEntryId },
-      fallbackDisplay: `[${cp.label}] · ${ago} · ${filesLabel}`,
+      fallbackDisplay: `[${cp.label}] · ${ago} · ${filesLabel}${gapSuffix}`,
       searchable: `${cp.label} checkpoint label`.toLowerCase(),
     });
   }
@@ -399,19 +543,36 @@ export interface OpenPickerOptions {
   initialFilter?: PickerFilterMode;
   continuePrompt?: string;
   now?: number;
+  blobRoot?: string;
+  cwd?: string;
 }
+
+const PREVIEW_MAX_FILES = 4;
 
 /**
  * Open a Pi-/tree-style interactive restore point selector via `ctx.ui.custom`,
  * falling back cleanly to `ctx.ui.select` when custom TUI components are unavailable.
  */
 export async function openRollbackPicker(
-  ctx: Pick<ExtensionCommandContext, "sessionManager" | "hasUI" | "ui">,
+  ctx: Pick<ExtensionCommandContext, "sessionManager" | "hasUI" | "ui"> & { cwd?: string },
   options: OpenPickerOptions = {},
 ): Promise<RollbackPickerItem | undefined> {
   const now = options.now ?? Date.now();
-  const allItems = buildRollbackPickerItems(ctx as BranchContext, now);
+  const branchCtx = ctx as BranchContext;
+  const allItems = buildRollbackPickerItems(branchCtx, now, options.blobRoot);
   if (!allItems.length) return undefined;
+  const allMutations = mutations(branchCtx);
+  const allGaps = rollbackGaps(branchCtx);
+  const previewCache = new Map<string, RollbackPickerPreview>();
+  const effectiveCwd = options.cwd ?? ctx.cwd;
+  const getPreview = (item: RollbackPickerItem): RollbackPickerPreview => {
+    let cached = previewCache.get(item.resolvedEntryId);
+    if (!cached) {
+      cached = buildRollbackPreview(allMutations, allGaps, item, { blobRoot: options.blobRoot, cwd: effectiveCwd });
+      previewCache.set(item.resolvedEntryId, cached);
+    }
+    return cached;
+  };
 
   const initialMode: PickerFilterMode = options.initialFilter ?? "default";
   const initialFiltered = filterRollbackPickerItems(allItems, initialMode);
@@ -555,8 +716,9 @@ export async function openRollbackPicker(
             const filesMeta = item.filesAffected > 0
               ? fg("warning", `Δ ${item.filesAffected} file${item.filesAffected === 1 ? "" : "s"}`)
               : fg("muted", "0 files");
+            const gapTag = item.gapsCrossed > 0 ? fg("warning", " · ⚠ gap") : "";
             const currentTag = item.isCurrent ? fg("accent", " · current") : "";
-            const meta = `  ${fg("muted", `· ${ago} · `)}${filesMeta}${currentTag}`;
+            const meta = `  ${fg("muted", `· ${ago} · `)}${filesMeta}${gapTag}${currentTag}`;
 
             const rawRow = `${cursor}${prefix}${mainText}${meta}`;
             const clipped = truncateAnsi(rawRow, safeWidth);
@@ -569,7 +731,66 @@ export async function openRollbackPicker(
           }
         }
 
-        lines.push("");
+        const selectedItem = filtered[selectedIndex];
+        if (selectedItem) {
+          const preview = getPreview(selectedItem);
+          lines.push("");
+          lines.push(border);
+          const totalChanged = preview.files.length + preview.roots.length;
+          if (totalChanged === 0 && preview.createdDirs.length === 0) {
+            lines.push(truncateAnsi(fg("muted", "  Preview: no tracked file changes after this point (conversation only)"), safeWidth));
+          } else {
+            const parts: string[] = [];
+            if (preview.files.length) {
+              parts.push(`${preview.files.length} file${preview.files.length === 1 ? "" : "s"} (+${preview.restoredCount} ~${preview.revertedCount} -${preview.deletedCount})`);
+            }
+            if (preview.createdDirs.length) {
+              parts.push(`${preview.createdDirs.length} new dir${preview.createdDirs.length === 1 ? "" : "s"}`);
+            }
+            if (preview.roots.length) {
+              parts.push(`${preview.roots.length} workspace snapshot${preview.roots.length === 1 ? "" : "s"}`);
+            }
+            lines.push(truncateAnsi(`  ${bold("Preview")}  ${fg("muted", parts.join(" · "))}`, safeWidth));
+
+            let shown = 0;
+            for (const change of preview.files) {
+              if (shown >= PREVIEW_MAX_FILES) break;
+              const badge = change.op === "+"
+                ? fg("success", "+")
+                : change.op === "-"
+                  ? fg("error", "-")
+                  : fg("warning", "~");
+              lines.push(truncateAnsi(`    ${badge} ${change.displayPath}`, safeWidth));
+              shown += 1;
+            }
+            for (const root of preview.roots) {
+              if (shown >= PREVIEW_MAX_FILES) break;
+              lines.push(truncateAnsi(`    ${fg("warning", "~")} [root] ${root}`, safeWidth));
+              shown += 1;
+            }
+            if (shown < PREVIEW_MAX_FILES && preview.files.length === 0) {
+              for (const dir of preview.createdDirs) {
+                if (shown >= PREVIEW_MAX_FILES) break;
+                lines.push(truncateAnsi(`    ${fg("error", "-")} ${dir}/`, safeWidth));
+                shown += 1;
+              }
+            }
+            const remaining = (preview.files.length + preview.roots.length) - shown;
+            if (remaining > 0) {
+              lines.push(truncateAnsi(fg("muted", `    … and ${remaining} more`), safeWidth));
+            }
+          }
+          if (preview.gaps.length > 0) {
+            const reasons = [...new Set(preview.gaps.map((g) => g.detail))].join(", ");
+            lines.push(
+              truncateAnsi(
+                fg("warning", `  ⚠ Crosses untracked gap (${reasons}) — those changes stay on disk`),
+                safeWidth,
+              ),
+            );
+          }
+        }
+
         lines.push(border);
         return lines;
       },
