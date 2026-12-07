@@ -2437,3 +2437,27 @@ test("regression: concurrent rollbacks waking from waitForIdle cannot clobber re
   const afterBlocked = await run.handlers.tool_call!({ toolName: "bash", input: { command: "echo ok" } }, run.ctx);
   assert.equal(afterBlocked, undefined);
 });
+
+test("regression: bash hint for missing path later created as a directory skips silently without warning", async () => {
+  const cwd = mkdtempSync(join(tmpdir(), "pi-rb-bash-dir-"));
+  const extParent = mkdtempSync(join(tmpdir(), "pi-rb-ext-dir-"));
+  cleanup.push(cwd, extParent);
+  const createdDir = join(extParent, "cockpit-src");
+
+  const run = harness(cwd, { overlayBash: false });
+  await run.handlers.agent_start!({}, run.ctx);
+  await run.handlers.turn_start!({ turnIndex: 0 }, run.ctx);
+  await run.handlers.tool_call!(
+    { toolName: "bash", input: { command: `cd ${extParent} && rm -rf cockpit-src && mkdir cockpit-src` } },
+    run.ctx,
+  );
+  mkdirSync(createdDir, { recursive: true });
+  await run.handlers.turn_end!({ turnIndex: 0 }, run.ctx);
+
+  assert.equal(
+    run.notifications.some((msg) => /Rollback could not record/.test(msg)),
+    false,
+    `expected no warning for bash-created directory, got: ${JSON.stringify(run.notifications)}`,
+  );
+  assert.equal(run.entries.filter((e) => e.customType === "pi-rollback-mutation").length, 0);
+});

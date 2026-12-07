@@ -573,6 +573,12 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
     for (const [key, item] of [...pendingFiles.entries()]) {
       if (onlyOrigin && item.origin !== onlyOrigin) continue;
       pendingFiles.delete(key);
+      // Best-effort bash hints can pre-record a non-existent path that the command then creates as a directory (e.g. `rm -rf dir && git clone ... dir`).
+      if (item.origin === "bash" && item.before.kind === "missing") {
+        let st: ReturnType<typeof lstatSync> | undefined;
+        try { st = lstatSync(item.path, { throwIfNoEntry: false }); } catch {}
+        if (st && !st.isFile() && !st.isSymbolicLink()) continue;
+      }
       try {
         const after = captureFileState(item.path, options.blobRoot);
         if (!sameFileState(item.before, after)) batch.push({ kind: "file", path: item.path, before: item.before, after, source: "tool" });
