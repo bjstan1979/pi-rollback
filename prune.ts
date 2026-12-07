@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   existsSync,
   lstatSync,
@@ -58,6 +58,9 @@ export interface PruneReport {
   skipped: string[];
   protected: string[];
   errors: string[];
+  blobsRemoved?: number;
+  blobBytesRemoved?: number;
+  remainingBlobBytes?: number;
 }
 
 interface LeaseRecord {
@@ -107,6 +110,12 @@ export interface PruneOptions {
   containmentRoot?: string;
   config: PruneConfig;
   dependencies?: PruneDependencies;
+  /** Optional override for the content-addressed blob directory (defaults to `<layoutRoot>/blobs` in normal mode). */
+  blobRoot?: string;
+  /** Blobs referenced by the currently active session (including unflushed pending files). */
+  protectedBlobs?: ReadonlySet<string>;
+  /** Session JSONL root scanned to protect blobs referenced by recent or leased sessions. */
+  sessionsDir?: string;
 }
 
 export const PRUNE_SETTING_NAMES = [
@@ -701,6 +710,162 @@ function sameActivity(a: ActivityRecord, b: ActivityRecord): boolean {
   return a.lastUsedAt === b.lastUsedAt && a.discoveredAt === b.discoveredAt;
 }
 
+const BLOB_SHARD_RE = /^[0-9a-f]{2}$/;
+const BLOB_REST_RE = /^[0-9a-f]{62}$/;
+const BLOB_JSON_RE = /"blob"\s*:\s*"([0-9a-f]{64})"/g;
+const SESSION_ID_FILE_RE = /_([0-9a-fA-F-]+)\.jsonl$/;
+const BLOB_INFLIGHT_GRACE_MS = 60 * 60 * 1_000;
+
+function sessionCandidateHash(sessionId: string): string {
+  return `sessions/${createHash("sha256").update(sessionId).digest("hex").slice(0, 24)}`;
+}
+
+function collectSessionProtectedBlobs(
+  sessionsDir: string,
+  leased: ReadonlySet<string>,
+  now: number,
+  retentionMs: number,
+  protectedBlobs: Set<string>,
+): void {
+  const rootStat = tryLstat(sessionsDir);
+  if (!rootStat || !rootStat.isDirectory() || rootStat.isSymbolicLink()) return;
+  const walk = (dir: string): void => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (entry.isSymbolicLink()) continue;
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(full);
+        continue;
+      }
+      if (!entry.isFile() || !entry.name.endsWith(".jsonl")) continue;
+      const st = lstatSync(full);
+      if (st.size === 0) continue;
+      const idMatch = SESSION_ID_FILE_RE.exec(entry.name);
+      const isLeased = Boolean(idMatch && leased.has(sessionCandidateHash(idMatch[1]!)));
+      const isRecent = st.mtimeMs + retentionMs > now;
+      if (!isLeased && !isRecent) continue;
+      const text = readFileSync(full, "utf8");
+      if (!text.includes('"blob"')) continue;
+      BLOB_JSON_RE.lastIndex = 0;
+      let match: RegExpExecArray | null;
+      while ((match = BLOB_JSON_RE.exec(text)) !== null) {
+        protectedBlobs.add(match[1]!);
+      }
+    }
+  };
+  walk(sessionsDir);
+}
+
+function pruneBlobs(
+  layoutRoot: string,
+  options: PruneOptions,
+  leased: ReadonlySet<string>,
+  now: number,
+  report: PruneReport,
+): void {
+  if (options.mode !== "normal") return;
+  const blobRoot = options.blobRoot ? resolve(options.blobRoot) : join(layoutRoot, "blobs");
+  const rootStat = tryLstat(blobRoot);
+  if (!rootStat) return;
+  if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) {
+    report.errors.push(`Unsafe rollback blob directory: ${blobRoot}`);
+    return;
+  }
+  assertSafeLayoutRoot(blobRoot);
+
+  const protectedBlobs = new Set<string>(options.protectedBlobs ?? []);
+  if (options.sessionsDir) {
+    try {
+      collectSessionProtectedBlobs(resolve(options.sessionsDir), leased, now, options.config.retentionMs, protectedBlobs);
+    } catch (error) {
+      report.errors.push(`Could not scan session blob references (skipping blob GC): ${String(error)}`);
+      return;
+    }
+  }
+
+  interface BlobEntry {
+    digest: string;
+    path: string;
+    bytes: number;
+    mtimeMs: number;
+  }
+  const blobs: BlobEntry[] = [];
+  let blobsRemoved = 0;
+  let blobBytesRemoved = 0;
+  let totalBlobBytes = 0;
+
+  for (const shard of readdirSync(blobRoot, { withFileTypes: true })) {
+    if (!shard.isDirectory() || shard.isSymbolicLink() || !BLOB_SHARD_RE.test(shard.name)) continue;
+    const shardDir = join(blobRoot, shard.name);
+    for (const file of readdirSync(shardDir, { withFileTypes: true })) {
+      if (!file.isFile() || file.isSymbolicLink()) continue;
+      const full = join(shardDir, file.name);
+      const st = tryLstat(full);
+      if (!st || !st.isFile() || st.isSymbolicLink()) continue;
+      if (file.name.startsWith(".blob-")) {
+        if (now - st.mtimeMs > BLOB_INFLIGHT_GRACE_MS) {
+          try {
+            unlinkSync(full);
+            blobsRemoved += 1;
+            blobBytesRemoved += st.size;
+          } catch {}
+        }
+        continue;
+      }
+      if (!BLOB_REST_RE.test(file.name)) continue;
+      blobs.push({ digest: `${shard.name}${file.name}`, path: full, bytes: st.size, mtimeMs: st.mtimeMs });
+      totalBlobBytes += st.size;
+    }
+  }
+
+  const remaining: BlobEntry[] = [];
+  for (const blob of blobs) {
+    if (!protectedBlobs.has(blob.digest) && blob.mtimeMs + options.config.retentionMs <= now) {
+      try {
+        unlinkSync(blob.path);
+        blobsRemoved += 1;
+        blobBytesRemoved += blob.bytes;
+        totalBlobBytes -= blob.bytes;
+        continue;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+          totalBlobBytes -= blob.bytes;
+          continue;
+        }
+        report.errors.push(`Could not remove expired rollback blob ${blob.path}: ${String(error)}`);
+      }
+    }
+    remaining.push(blob);
+  }
+
+  if (options.config.maxBytes > 0 && report.remainingBytes + totalBlobBytes > options.config.maxBytes) {
+    const evictable = remaining
+      .filter((blob) => !protectedBlobs.has(blob.digest) && now - blob.mtimeMs > BLOB_INFLIGHT_GRACE_MS)
+      .sort((a, b) => a.mtimeMs - b.mtimeMs || a.digest.localeCompare(b.digest));
+    for (const blob of evictable) {
+      if (report.remainingBytes + totalBlobBytes <= options.config.maxBytes) break;
+      try {
+        unlinkSync(blob.path);
+        blobsRemoved += 1;
+        blobBytesRemoved += blob.bytes;
+        totalBlobBytes -= blob.bytes;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+          totalBlobBytes -= blob.bytes;
+        } else {
+          report.errors.push(`Could not evict rollback blob ${blob.path}: ${String(error)}`);
+        }
+      }
+    }
+  }
+
+  report.blobsRemoved = blobsRemoved;
+  report.blobBytesRemoved = blobBytesRemoved;
+  report.remainingBlobBytes = Math.max(0, totalBlobBytes);
+  report.bytesRemoved += blobBytesRemoved;
+  report.remainingBytes += Math.max(0, totalBlobBytes);
+}
+
 export function pruneSnapshots(options: PruneOptions): PruneReport {
   const report: PruneReport = { planned: [], removed: [], bytesRemoved: 0, remainingBytes: 0, skipped: [], protected: [], errors: [] };
   if (!options.config.enabled) {
@@ -813,6 +978,7 @@ export function pruneSnapshots(options: PruneOptions): PruneReport {
           report.errors.push(`Could not remove rollback snapshot ${candidate.path}: ${String(error)}`);
         }
       }
+      pruneBlobs(layoutRoot, options, leased, rt.now(), report);
     } finally {
       releaseLock(lock);
     }

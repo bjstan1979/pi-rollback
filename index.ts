@@ -43,6 +43,7 @@ import {
   execInOverlay,
   parseOverlayBackend,
   parseOverlayEnabled,
+  parseOverlayLimits,
   probeOverlaySupport,
   type OverlayBackendPreference,
 } from "./overlay.js";
@@ -54,6 +55,7 @@ import {
   REDO_TYPE,
   RESULT_TYPE,
   ROLLBACK_RESULT_EVENT,
+  STATE_TYPE,
   TURN_END_LABEL,
   VERSION,
   isRunStartLabel,
@@ -69,6 +71,7 @@ import {
   type RestoreOption,
   type RollbackArgs,
   type RollbackResult,
+  type RollbackStateRecord,
   type RootMutation,
   type RootState,
   type SessionEntry,
@@ -104,9 +107,11 @@ import {
   latestRollbackResult,
   mutations,
   parseRollbackArgs,
+  parseRollbackControlCommand,
   pickOption,
   resolveLabelQuery,
   resolvedCheckpoints,
+  rollbackEnabledState,
 } from "./targets.js";
 
 export {
@@ -206,11 +211,12 @@ async function applyMutation(
   cwd: string,
   blobRoot: string | undefined,
   extraStores: readonly string[],
+  ioOptions: { fsync?: boolean } = {},
 ): Promise<{ files: number; undo?: AppliedState }> {
   if (mutation.kind === "file") {
     if (sandboxed && !isWithin(cwd, mutation.path)) throw new Error(`Sandbox rollback refused external path: ${mutation.path}`);
-    const undo: AppliedState = { kind: "file", path: mutation.path, state: captureFileState(mutation.path, blobRoot) };
-    restoreFileState(mutation.path, mutation[side], blobRoot);
+    const undo: AppliedState = { kind: "file", path: mutation.path, state: captureFileState(mutation.path, blobRoot, ioOptions) };
+    restoreFileState(mutation.path, mutation[side], blobRoot, ioOptions);
     return { files: 1, undo };
   }
   if (sandboxed && resolve(mutation.root) !== resolve(cwd)) throw new Error(`Sandbox rollback refused external root: ${mutation.root}`);
@@ -300,6 +306,9 @@ export interface RollbackExtensionOptions {
   workspaceRoots?: string[];
   overlayBash?: boolean;
   overlayBackend?: OverlayBackendPreference;
+  maxOverlayFiles?: number;
+  maxOverlayBytes?: number;
+  sessionsDir?: string;
 }
 
 export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExtensionOptions = {}): void {
@@ -318,6 +327,11 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
   const overlayBackendPref = options.overlayBackend !== undefined
     ? options.overlayBackend
     : parseOverlayBackend(settingsPath, options.pruneEnv?.PI_ROLLBACK_OVERLAY_BACKEND !== undefined ? options.pruneEnv : process.env);
+  const parsedOverlayLimits = parseOverlayLimits(settingsPath, options.pruneEnv ?? process.env);
+  const overlayLimits = {
+    maxFiles: options.maxOverlayFiles ?? parsedOverlayLimits.maxFiles,
+    maxBytes: options.maxOverlayBytes ?? parsedOverlayLimits.maxBytes,
+  };
   const overlayProbe = !sandboxed && overlayEnabled
     ? probeOverlaySupport(false, overlayBackendPref)
     : undefined;
@@ -331,6 +345,7 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
   const leases = new Map<string, LeaseHandle>();
   let agentRun = 0;
   let currentTurnIndex = 0;
+  let rollbackDisabled = false;
   let guardedTurn: string | undefined;
   let unsafeRootWarned = false;
   const emittedResultKeys = new Set<string>();
@@ -352,10 +367,27 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
     return { root: normalLayoutRoot, mode: "normal", candidate: `sessions/${sessionHash}` };
   };
 
+  const syncRollbackUiStatus = (ctx: CheckpointContext): void => {
+    if (!ctx.hasUI || typeof ctx.ui?.setStatus !== "function") return;
+    if (!rollbackDisabled) {
+      ctx.ui.setStatus("pi-rollback", undefined);
+      return;
+    }
+    const uiWithTheme = ctx.ui as { theme?: { fg?: (color: string, text: string) => string } };
+    const badge = typeof uiWithTheme.theme?.fg === "function"
+      ? uiWithTheme.theme.fg("warning", "rollback: OFF")
+      : "rollback: OFF";
+    ctx.ui.setStatus("pi-rollback", badge);
+  };
+
   let referencedMemo: { key: string; entries: number; value: Set<string> } | undefined;
   const referencedCandidates = (ctx: CheckpointContext, layout: ReturnType<typeof layoutFor>): Set<string> => {
-    const entries = ctx.sessionManager.getEntries() as SessionEntry[];
     const memoKey = `${layout.root}\0${layout.candidate}`;
+    const mgr = ctx.sessionManager as { getEntryCount?: () => number; getEntries(): unknown[] };
+    if (referencedMemo && referencedMemo.key === memoKey && typeof mgr.getEntryCount === "function") {
+      if (referencedMemo.entries === mgr.getEntryCount()) return new Set(referencedMemo.value);
+    }
+    const entries = ctx.sessionManager.getEntries() as SessionEntry[];
     if (referencedMemo && referencedMemo.key === memoKey && referencedMemo.entries === entries.length) return new Set(referencedMemo.value);
     const referenced = new Set<string>([layout.candidate]);
     const addStore = (storeBase: unknown, root?: unknown): void => {
@@ -449,6 +481,37 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
     return appended;
   };
 
+  const collectActiveSessionBlobs = (ctx: CheckpointContext): Set<string> => {
+    const blobs = new Set<string>();
+    const addState = (state: FileState | undefined): void => {
+      if (state?.kind === "file" && typeof state.blob === "string") blobs.add(state.blob);
+    };
+    for (const item of pendingFiles.values()) addState(item.before);
+    const entries = typeof ctx.sessionManager.getEntries === "function"
+      ? (ctx.sessionManager.getEntries() as SessionEntry[])
+      : activeEntries(ctx);
+    for (const entry of entries) {
+      if (entry.type !== "custom" || !entry.data || typeof entry.data !== "object") continue;
+      if (entry.customType === MUTATION_TYPE) {
+        const mutation = entry.data as Partial<FileMutation>;
+        if (mutation.kind === "file") {
+          addState(mutation.before);
+          addState(mutation.after);
+        }
+      } else if (entry.customType === REDO_TYPE) {
+        const redo = entry.data as Partial<RedoRecord>;
+        for (const guard of redo.fileGuards ?? []) addState(guard.state);
+        for (const mutation of redo.mutations ?? []) {
+          if (mutation.kind === "file") {
+            addState(mutation.before);
+            addState(mutation.after);
+          }
+        }
+      }
+    }
+    return blobs;
+  };
+
   const executePrune = async (ctx: CheckpointContext, honorInterval: boolean, notifyResult = true): Promise<PruneReport | undefined> => {
     await protectCurrentWithRetry(ctx);
     if (pruneConfig.warning && !pruneWarningShown) {
@@ -462,6 +525,9 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
       const previous = Math.max(lastPruneAt ?? 0, readLastPruneAt(layout.root) ?? 0);
       if (previous > 0 && now - previous < pruneConfig.intervalMs) return undefined;
     }
+    const sessionsDir = options.sessionsDir !== undefined
+      ? options.sessionsDir
+      : (options.normalLayoutRoot === undefined ? join(getAgentDir(), "sessions") : undefined);
     const report = pruneSnapshots({
       layoutRoot: layout.root,
       mode: layout.mode,
@@ -469,6 +535,9 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
       containmentRoot: layout.mode === "sandbox" ? ctx.cwd : undefined,
       config: pruneConfig,
       dependencies: options.pruneDependencies,
+      blobRoot: layout.mode === "normal" ? options.blobRoot : undefined,
+      protectedBlobs: layout.mode === "normal" ? collectActiveSessionBlobs(ctx) : undefined,
+      sessionsDir: layout.mode === "normal" ? sessionsDir : undefined,
     });
     if (!report.errors.length) {
       lastPruneAt = now;
@@ -537,14 +606,18 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
     return added;
   };
 
-  const captureExternalChanges = async (ctx: CheckpointContext): Promise<void> => {
+  const EXTERNAL_MISSING_SKIP_THRESHOLD = 2_048;
+
+  const captureExternalChanges = async (ctx: CheckpointContext, full = false): Promise<void> => {
     if (sandboxed) return;
     const latestFiles = new Map<string, FileState>();
     for (const item of mutations(ctx)) {
       if (item.kind === "file") latestFiles.set(item.path, item.after);
     }
+    const skipMissing = !full && latestFiles.size > EXTERNAL_MISSING_SKIP_THRESHOLD;
     const batch: PendingMutationRecord[] = [];
     for (const [path, before] of latestFiles) {
+      if (skipMissing && before.kind === "missing") continue;
       try {
         const after = captureFileState(path, options.blobRoot);
         if (!sameFileState(before, after)) batch.push({ kind: "file", path, before, after, source: "external" });
@@ -556,6 +629,7 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
   };
 
   pi.on("tool_call", async (event, ctx) => {
+    if (rollbackDisabled) return;
     try {
       // Inside the try: a lease error (e.g. a concurrent prune holding the lock)
       // must degrade to a warning, never escape the hook and block the tool.
@@ -636,8 +710,10 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
     labeledEntries.clear();
     referencedMemo = undefined;
     agentRun = 0;
+    rollbackDisabled = false;
     emittedResultKeys.clear();
     try {
+      rollbackDisabled = !rollbackEnabledState(ctx);
       const existing = checkpoints(ctx);
       for (const checkpoint of existing) {
         labeledEntries.add(checkpoint.entryId);
@@ -658,6 +734,7 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
       pendingFiles.clear();
       pendingRoots.clear();
     }
+    syncRollbackUiStatus(ctx);
     try {
       await executePrune(ctx, true);
     } catch (error) {
@@ -680,10 +757,11 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
 
   pi.on("turn_start", async (event, ctx) => {
     if (typeof event.turnIndex === "number") currentTurnIndex = event.turnIndex;
+    if (rollbackDisabled) return;
     try {
       protectCurrent(ctx);
       await flushPending(ctx);
-      await captureExternalChanges(ctx);
+      await captureExternalChanges(ctx, false);
       await saveCheckpoint(pi, ctx, `rollback-before-${agentRun}-${currentTurnIndex}`, sandboxed, labeledEntries);
     } catch (error) {
       notify(ctx, `Rollback checkpoint skipped: ${String(error)}`);
@@ -691,6 +769,7 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
   });
 
   pi.on("turn_end", async (_event, ctx) => {
+    if (rollbackDisabled) return;
     try {
       protectCurrent(ctx);
       await flushPending(ctx);
@@ -704,6 +783,7 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
   const resultKey = (entryId: string, result: RollbackResult): string => `${entryId}:${result.createdAt}:${result.ok ? "ok" : "failed"}:${result.files ?? 0}`;
 
   const rollbackContextNote = (ctx: BranchContext): string | undefined => {
+    if (rollbackDisabled) return undefined;
     const entries = activeEntries(ctx);
     const branch: BranchContext = { sessionManager: { getBranch: () => entries } };
     const latest = latestRollbackResult(entries);
@@ -787,7 +867,7 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
       await protectCurrentWithRetry(ctx);
       await ctx.waitForIdle();
       await flushPending(ctx);
-      await captureExternalChanges(ctx);
+      await captureExternalChanges(ctx, true);
       target = findCheckpoint(ctx, args);
       const sourceEntryId = ctx.sessionManager.getLeafId();
       if (!sourceEntryId) throw new Error("No active session entry to redo");
@@ -815,9 +895,10 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
         };
       } else {
         preflightFileMutations(selected, "before", sandboxed, ctx.cwd, options.blobRoot);
+        const restoreIo = { fsync: selected.length <= 32 };
         try {
           for (const mutation of selected) {
-            const outcome = await applyMutation(pi, mutation, "before", sandboxed, ctx.cwd, options.blobRoot, extraStores);
+            const outcome = await applyMutation(pi, mutation, "before", sandboxed, ctx.cwd, options.blobRoot, extraStores, restoreIo);
             files += outcome.files;
             if (outcome.undo) applied.push(outcome.undo);
           }
@@ -871,6 +952,8 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
       } catch (error) {
         notify(ctx, `Rollback succeeded, but redo could not be recorded: ${String(error)}`);
       }
+      rollbackDisabled = !rollbackEnabledState(ctx);
+      syncRollbackUiStatus(ctx);
       if (args.continuePrompt?.trim()) {
         try {
           await pi.sendUserMessage(args.continuePrompt.trim());
@@ -916,9 +999,11 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
       } else {
         await assertRedoGuards(pi, redo, options.blobRoot, extraStores);
         preflightFileMutations(redo.mutations ?? [], "after", sandboxed, ctx.cwd, options.blobRoot);
+        const redoMutations = redo.mutations ?? [];
+        const redoIo = { fsync: redoMutations.length <= 32 };
         try {
-          for (const mutation of redo.mutations ?? []) {
-            const outcome = await applyMutation(pi, mutation, "after", sandboxed, ctx.cwd, options.blobRoot, extraStores);
+          for (const mutation of redoMutations) {
+            const outcome = await applyMutation(pi, mutation, "after", sandboxed, ctx.cwd, options.blobRoot, extraStores, redoIo);
             files += outcome.files;
             if (outcome.undo) applied.push(outcome.undo);
           }
@@ -941,6 +1026,8 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
       }
       const restoredResult = latestRollbackResult(activeEntries(ctx));
       if (restoredResult) emittedResultKeys.add(resultKey(restoredResult.entryId, restoredResult.data));
+      rollbackDisabled = !rollbackEnabledState(ctx);
+      syncRollbackUiStatus(ctx);
       if (ctx.hasUI) ctx.ui.notify(`Redid ${files} file(s) and restored checkpoint branch ${redo.targetLabel}`, "info");
     } catch (error) {
       if (ctx.hasUI) ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
@@ -948,6 +1035,7 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
   };
 
   pi.on("agent_settled", async (_event, ctx) => {
+    if (rollbackDisabled) return;
     try {
       protectCurrent(ctx);
       if (pendingFiles.size || pendingRoots.size) await flushPending(ctx);
@@ -961,6 +1049,10 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
     description: "Save a rollback checkpoint (label is free-form text)",
     handler: async (args, ctx) => {
       try {
+        if (rollbackDisabled) {
+          if (ctx.hasUI) ctx.ui.notify("Rollback tracking is disabled for this session. Run /rollback enable first.", "warning");
+          return;
+        }
         protectCurrent(ctx);
         let label = args.trim();
         if (!label && ctx.hasUI && typeof ctx.ui.input === "function") {
@@ -973,7 +1065,7 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
         }
         await ctx.waitForIdle();
         await flushPending(ctx);
-        await captureExternalChanges(ctx);
+        await captureExternalChanges(ctx, true);
         const finalLabel = label || `checkpoint-${compactTimestamp()}`;
         const checkpoint = await saveCheckpoint(pi, ctx, finalLabel, sandboxed, labeledEntries);
         if (ctx.hasUI) ctx.ui.notify(checkpoint ? `Checkpoint saved: ${finalLabel}` : "No session entry to checkpoint", checkpoint ? "info" : "warning");
@@ -1032,9 +1124,55 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
   });
 
   pi.registerCommand("rollback", {
-    description: "Restore files and conversation — bare /rollback opens a picker; direct: /rollback <label> | <n> | run <n> | turn <n> [-- <continue prompt>]",
+    description: "Restore files and conversation or toggle tracking — bare /rollback opens a picker; direct: /rollback disable | enable | status | <label> | <n> | run <n> | turn <n> [-- <continue prompt>]",
     handler: async (raw, ctx) => {
       try {
+        const control = parseRollbackControlCommand(raw);
+        if (control === "disable") {
+          if (rollbackDisabled) {
+            syncRollbackUiStatus(ctx);
+            if (ctx.hasUI) ctx.ui.notify("Rollback tracking is already disabled for this session.", "info");
+            return;
+          }
+          await ctx.waitForIdle();
+          await flushPending(ctx);
+          pendingFiles.clear();
+          pendingRoots.clear();
+          rollbackDisabled = true;
+          pi.appendEntry(STATE_TYPE, { version: 1, enabled: false, updatedAt: Date.now() } satisfies RollbackStateRecord);
+          syncRollbackUiStatus(ctx);
+          if (ctx.hasUI) {
+            ctx.ui.notify("Rollback tracking disabled for this session (bash runs directly without OverlayFS/blobs). Run /rollback enable to turn it back on.", "info");
+          }
+          return;
+        }
+        if (control === "enable") {
+          if (!rollbackDisabled) {
+            syncRollbackUiStatus(ctx);
+            if (ctx.hasUI) ctx.ui.notify("Rollback tracking is already enabled for this session.", "info");
+            return;
+          }
+          rollbackDisabled = false;
+          pi.appendEntry(STATE_TYPE, { version: 1, enabled: true, updatedAt: Date.now() } satisfies RollbackStateRecord);
+          syncRollbackUiStatus(ctx);
+          if (ctx.hasUI) ctx.ui.notify("Rollback tracking re-enabled for this session.", "info");
+          return;
+        }
+        if (control === "status") {
+          syncRollbackUiStatus(ctx);
+          const count = checkpoints(ctx).length;
+          const overlayDesc = overlayActive ? `active (${overlayProbe?.backend ?? "auto"})` : "inactive";
+          const limitDesc = `${overlayLimits.maxFiles === 0 ? "unlimited" : overlayLimits.maxFiles} files / ${
+            overlayLimits.maxBytes === 0 ? "unlimited" : `${Math.round(overlayLimits.maxBytes / (1024 * 1024))} MiB`
+          }`;
+          if (ctx.hasUI) {
+            ctx.ui.notify(
+              `Rollback tracking: ${rollbackDisabled ? "DISABLED" : "ENABLED"} · overlay: ${overlayDesc} · bulk cap: ${limitDesc} · checkpoints: ${count}`,
+              "info",
+            );
+          }
+          return;
+        }
         protectCurrent(ctx);
         if (!raw.trim() && ctx.hasUI && typeof ctx.ui.select === "function") {
           const menu = buildRestoreMenu(ctx);
@@ -1088,9 +1226,15 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
       label: Type.Optional(Type.String({ description: "Short free-form label, e.g. 'before db migration'. Defaults to a timestamp." })),
     }),
     async execute(_id, params, _signal, _onUpdate, ctx) {
+      if (rollbackDisabled) {
+        return {
+          content: [{ type: "text", text: "Rollback tracking is currently disabled for this session (user ran /rollback disable). Run /rollback enable before saving checkpoints." }],
+          details: { saved: false, disabled: true },
+        };
+      }
       protectCurrent(ctx);
       await flushPending(ctx);
-      await captureExternalChanges(ctx);
+      await captureExternalChanges(ctx, true);
       const label = (params.label ?? "").trim() || `checkpoint-${compactTimestamp()}`;
       const checkpoint = await saveCheckpoint(pi, ctx, label, sandboxed, labeledEntries);
       if (!checkpoint) return { content: [{ type: "text", text: "No session entry to checkpoint." }], details: { saved: false } };
@@ -1160,7 +1304,7 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
       ...createBashDef(process.cwd()),
       async execute(toolCallId: string, params: any, signal: AbortSignal | undefined, onUpdate: any, ctx: any) {
         const effectiveCwd = ctx.cwd || process.cwd();
-        if (!canUseOverlayForCwd(effectiveCwd)) {
+        if (rollbackDisabled || !canUseOverlayForCwd(effectiveCwd)) {
           return createBashDef(effectiveCwd).execute(toolCallId, params, signal, onUpdate, ctx);
         }
         const localOps = createLocalBashOps();
@@ -1210,15 +1354,34 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
               const canonicalCwd = canonicalMutationPath(execCwd, execCwd);
               pendingRoots.delete(resolvedCwd);
               pendingRoots.delete(canonicalCwd);
-              const { changes, touchedPaths } = commitOverlay(canonicalCwd, ovl.upperDir, ovl.deletedRelPaths, options.blobRoot);
+              const { changes, touchedPaths, skippedBulk } = commitOverlay(
+                canonicalCwd,
+                ovl.upperDir,
+                ovl.deletedRelPaths,
+                options.blobRoot,
+                { maxFiles: overlayLimits.maxFiles, maxBytes: overlayLimits.maxBytes },
+              );
               for (const p of touchedPaths) pendingFiles.delete(p);
-              appendMutationRecords(ctx, changes.map((change) => ({
-                kind: "file" as const,
-                path: change.path,
-                before: change.before,
-                after: change.after,
-                source: "tool" as const,
-              })));
+              if (skippedBulk) {
+                for (const key of [...pendingFiles.keys()]) {
+                  if (touchedPaths.some((t) => key === t || isWithin(t, key))) pendingFiles.delete(key);
+                }
+                const limitText = skippedBulk.reason === "files"
+                  ? `>${skippedBulk.limit} files`
+                  : `>${Math.round(skippedBulk.limit / (1024 * 1024))} MiB`;
+                notify(
+                  ctx,
+                  `Rollback skipped journaling bulk bash command (${limitText}): changes were applied to disk without blob backups. Use /rollback disable for intentional bulk cleanup, or adjust PI_ROLLBACK_MAX_OVERLAY_FILES / PI_ROLLBACK_MAX_OVERLAY_BYTES.`,
+                );
+              } else {
+                appendMutationRecords(ctx, changes.map((change) => ({
+                  kind: "file" as const,
+                  path: change.path,
+                  before: change.before,
+                  after: change.after,
+                  source: "tool" as const,
+                })));
+              }
               return { exitCode: ovl.exitCode };
             } finally {
               ovl.cleanup();

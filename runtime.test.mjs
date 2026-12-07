@@ -699,3 +699,32 @@ test("sandbox redo checks workspace guard and restores pre-redo state when cance
 	await sb.runCommand("redo", "");
 	assert.equal(await readFile(target, "utf8"), "v2\n");
 });
+
+test("/rollback disable, status, and enable work through the real extension loader", async (t) => {
+	const h = await loadRollback(t, { deepTracking: false, overlayBash: true });
+	const target = join(h.work, "a.txt");
+	await writeFile(target, "v1\n");
+
+	await h.emit("agent_start", {});
+	await h.emit("turn_start", { turnIndex: 0 });
+	await h.emit("tool_call", { toolName: "write", input: { path: "a.txt" } });
+	await writeFile(target, "v2\n");
+	await h.emit("turn_end", { turnIndex: 0 });
+
+	await h.runCommand("rollback", "disable");
+	assert.match(h.notifications.at(-1)?.message ?? "", /disabled for this session/i);
+	await h.runCommand("rollback", "status");
+	assert.match(h.notifications.at(-1)?.message ?? "", /DISABLED/);
+
+	const beforeCount = h.branch.filter((e) => e.customType === "pi-rollback-mutation").length;
+	await h.emit("turn_start", { turnIndex: 1 });
+	await h.emit("tool_call", { toolName: "write", input: { path: "a.txt" } });
+	await writeFile(target, "v3-off\n");
+	await h.emit("turn_end", { turnIndex: 1 });
+	assert.equal(h.branch.filter((e) => e.customType === "pi-rollback-mutation").length, beforeCount);
+
+	await h.runCommand("rollback", "enable");
+	assert.match(h.notifications.at(-1)?.message ?? "", /re-enabled/i);
+	await h.runCommand("rollback", "status");
+	assert.match(h.notifications.at(-1)?.message ?? "", /ENABLED/);
+});

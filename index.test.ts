@@ -146,7 +146,7 @@ function mockPi(): ExtensionAPI {
   return { exec } as ExtensionAPI;
 }
 
-function harness(cwd: string, options: { sandboxed?: boolean; deepTracking?: boolean; guardDestructive?: boolean; overlayBash?: boolean; workspaceRoots?: string[]; sendUserMessageError?: Error; pruneSettings?: Record<string, unknown>; selectChoice?: string | undefined; selectResolver?: (choices: string[]) => string | undefined; confirmValue?: boolean; inputValue?: string | undefined; noUI?: boolean; execImpl?: typeof exec } = {}) {
+function harness(cwd: string, options: { sandboxed?: boolean; deepTracking?: boolean; guardDestructive?: boolean; overlayBash?: boolean; maxOverlayFiles?: number; maxOverlayBytes?: number; workspaceRoots?: string[]; sendUserMessageError?: Error; pruneSettings?: Record<string, unknown>; selectChoice?: string | undefined; selectResolver?: (choices: string[]) => string | undefined; confirmValue?: boolean; inputValue?: string | undefined; noUI?: boolean; execImpl?: typeof exec } = {}) {
   cleanup.push(sessionStore("session-test"));
   const handlers: Record<string, (event: any, ctx: any) => Promise<any>> = {};
   const commands: Record<string, (args: string, ctx: any) => Promise<void>> = {};
@@ -175,6 +175,7 @@ function harness(cwd: string, options: { sandboxed?: boolean; deepTracking?: boo
   };
   let navigatedTo: string | undefined;
   const notifications: string[] = [];
+  const statuses = new Map<string, string | undefined>();
   const sentMessages: Array<{ content: string; options: unknown }> = [];
   const emitted: Array<{ event: string; data: unknown }> = [];
   const pi = {
@@ -199,6 +200,7 @@ function harness(cwd: string, options: { sandboxed?: boolean; deepTracking?: boo
     hasUI: !options.noUI,
     ui: {
       notify(message: string) { notifications.push(message); },
+      setStatus(key: string, text: string | undefined) { statuses.set(key, text); },
       async select(_title: string, choices: string[]) {
         if (options.selectResolver) return options.selectResolver(choices);
         return options.selectChoice !== undefined && choices.includes(options.selectChoice) ? options.selectChoice : undefined;
@@ -251,6 +253,8 @@ function harness(cwd: string, options: { sandboxed?: boolean; deepTracking?: boo
       pruneSettingsPath: join(pruneRoot, "settings.json"),
       workspaceRoots: options.workspaceRoots,
       overlayBash: options.overlayBash,
+      maxOverlayFiles: options.maxOverlayFiles,
+      maxOverlayBytes: options.maxOverlayBytes,
     });
   } finally {
     if (oldMode === undefined) delete process.env.HCOM_WORKER_SANDBOX; else process.env.HCOM_WORKER_SANDBOX = oldMode;
@@ -262,7 +266,7 @@ function harness(cwd: string, options: { sandboxed?: boolean; deepTracking?: boo
       if (value === undefined) delete process.env[name]; else process.env[name] = value;
     }
   }
-  return { handlers, commands, tools, toolDefs, entries, ctx, notifications, sentMessages, emitted, pruneRoot, pushUser, navigatedTo: () => navigatedTo, activeEntries: branch };
+  return { handlers, commands, tools, toolDefs, entries, ctx, notifications, statuses, sentMessages, emitted, pruneRoot, pushUser, navigatedTo: () => navigatedTo, activeEntries: branch };
 }
 
 test("root snapshot restores files without touching the project git index", async () => {
@@ -2176,4 +2180,83 @@ test("regression: currentSeq scans without sorting and bulk overlay mutations ap
       assert.equal(readFileSync(join(bulkDir, `f-${total - 1}.txt`), "utf8"), `payload-${total - 1}\n`);
     }
   }
+});
+
+test("/rollback disable, status, and enable toggle tracking, TUI status, persistence, and label:disable disambiguation", async () => {
+  const cwd = mkdtempSync(join(tmpdir(), "pi-rb-toggle-"));
+  cleanup.push(cwd);
+  const file = join(cwd, "note.txt");
+  writeFileSync(file, "v1\n");
+
+  const run = harness(cwd, { overlayBash: true });
+  await run.handlers.agent_start!({}, run.ctx);
+  await run.handlers.turn_start!({ turnIndex: 0 }, run.ctx);
+  await run.commands.checkpoint!("disable", run.ctx);
+  await run.handlers.tool_call!({ toolName: "write", input: { path: "note.txt" } }, run.ctx);
+  writeFileSync(file, "v2\n");
+  await run.handlers.turn_end!({ turnIndex: 0 }, run.ctx);
+
+  // Disable rollback tracking via slash command
+  await run.commands.rollback!("disable", run.ctx);
+  assert.equal(run.statuses.get("pi-rollback"), "rollback: OFF");
+  assert.match(run.notifications.at(-1)!, /disabled for this session/i);
+
+  // Status command reports disabled state
+  await run.commands.rollback!("status", run.ctx);
+  assert.match(run.notifications.at(-1)!, /DISABLED/);
+
+  // While disabled: turns, tool calls, overlay bash, and checkpoint tool skip journaling/blobs
+  const mutationsBefore = run.entries.filter((e) => e.customType === "pi-rollback-mutation").length;
+  const checkpointsBefore = run.entries.filter((e) => e.customType === "pi-rollback-checkpoint").length;
+  await run.handlers.turn_start!({ turnIndex: 1 }, run.ctx);
+  await run.handlers.tool_call!({ toolName: "write", input: { path: "note.txt" } }, run.ctx);
+  writeFileSync(file, "v3-untracked\n");
+  if (run.toolDefs.bash) {
+    await run.toolDefs.bash.execute("call-untracked", { command: "echo extra > untracked.txt" }, undefined, undefined, run.ctx);
+    assert.equal(readFileSync(join(cwd, "untracked.txt"), "utf8"), "extra\n");
+  }
+  await run.handlers.turn_end!({ turnIndex: 1 }, run.ctx);
+  assert.equal(run.entries.filter((e) => e.customType === "pi-rollback-mutation").length, mutationsBefore);
+  assert.equal(run.entries.filter((e) => e.customType === "pi-rollback-checkpoint").length, checkpointsBefore);
+
+  const cpToolRes = await run.toolDefs.checkpoint.execute("cp-1", { label: "blocked" }, undefined, undefined, run.ctx);
+  assert.equal(cpToolRes.details.disabled, true);
+
+  // Disabled state persists across session_start reload
+  await run.handlers.session_start!({}, run.ctx);
+  assert.equal(run.statuses.get("pi-rollback"), "rollback: OFF");
+
+  // Re-enable via `on` alias clears TUI status and resumes tracking
+  await run.commands.rollback!("on", run.ctx);
+  assert.equal(run.statuses.get("pi-rollback"), undefined);
+  await run.handlers.turn_start!({ turnIndex: 2 }, run.ctx);
+  assert.ok(run.entries.filter((e) => e.customType === "pi-rollback-checkpoint").length > checkpointsBefore);
+
+  // Explicit `label:disable` still resolves a checkpoint literally named "disable"
+  await run.commands.rollback!("label:disable", run.ctx);
+  assert.equal(readFileSync(file, "utf8"), "v1\n");
+});
+
+test("bulk overlay cap applies changes to disk without journaling blobs or mutations and notifies user", async () => {
+  if (process.platform !== "linux") return;
+  const cwd = mkdtempSync(join(tmpdir(), "pi-rb-bulk-cap-"));
+  cleanup.push(cwd);
+  const bulkDir = join(cwd, "big");
+  mkdirSync(bulkDir, { recursive: true });
+  for (let i = 0; i < 40; i += 1) writeFileSync(join(bulkDir, `f-${i}.txt`), `data-${i}\n`);
+
+  const run = harness(cwd, { overlayBash: true, maxOverlayFiles: 25 });
+  if (!run.toolDefs.bash) return;
+
+  await run.handlers.agent_start!({}, run.ctx);
+  await run.handlers.turn_start!({ turnIndex: 0 }, run.ctx);
+  await run.handlers.tool_call!({ toolName: "bash", input: { command: "rm -rf big" } }, run.ctx);
+  await run.toolDefs.bash.execute("call-cap", { command: "rm -rf big" }, undefined, undefined, run.ctx);
+
+  assert.equal(existsSync(bulkDir), false);
+  assert.equal(run.entries.filter((e) => e.customType === "pi-rollback-mutation").length, 0);
+  assert.ok(
+    run.notifications.some((msg) => /skipped journaling bulk bash command/i.test(msg) && />25 files/.test(msg)),
+    `expected bulk skip warning, got: ${JSON.stringify(run.notifications)}`,
+  );
 });

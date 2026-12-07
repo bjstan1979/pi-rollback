@@ -2,6 +2,7 @@ import { afterEach, test } from "node:test";
 import assert from "node:assert/strict";
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -26,6 +27,7 @@ import {
   type PruneDependencies,
   type ProcessLiveness,
 } from "./prune.js";
+import { storeBlob } from "./journal.js";
 
 const DAY = 24 * 60 * 60 * 1_000;
 const cleanup: string[] = [];
@@ -460,4 +462,75 @@ test("assertSafeLayoutRoot rejects dangling symlinks at target and ancestor", ()
   // 2. Dangling symlink at ancestor .pi inside contained workspace.
   symlinkSync(missingTarget, join(workspace, ".pi"));
   assert.throws(() => assertSafeLayoutRoot(join(workspace, ".pi", ".rollback-snapshots"), workspace), /symbolic-link rollback layout ancestor/);
+});
+
+test("pruneSnapshots garbage-collects expired and over-cap blobs while protecting active, recent-session, and in-flight blobs", () => {
+  const dir = root();
+  const layoutRoot = join(dir, "rollback-snapshots");
+  const blobRoot = join(layoutRoot, "blobs");
+  const sessionsDir = join(dir, "sessions");
+  mkdirSync(sessionsDir, { recursive: true });
+
+  const now = 1_800_000_000_000;
+  const oldSec = (now - 10 * DAY) / 1000;
+  const midSec = (now - 2 * DAY) / 1000;
+  const freshSec = (now - 5 * 60 * 1000) / 1000;
+
+  const expiredDigest = storeBlob(Buffer.from("expired-blob-payload"), blobRoot);
+  const protectedActiveDigest = storeBlob(Buffer.from("active-session-old-blob"), blobRoot);
+  const recentSessionDigest = storeBlob(Buffer.from("recent-session-reused-old-blob"), blobRoot);
+  const overCapOldDigest = storeBlob(Buffer.from("x".repeat(4000)), blobRoot);
+  const inflightDigest = storeBlob(Buffer.from("y".repeat(4000)), blobRoot);
+
+  const blobFile = (d: string) => join(blobRoot, d.slice(0, 2), d.slice(2));
+  utimesSync(blobFile(expiredDigest), oldSec, oldSec);
+  utimesSync(blobFile(protectedActiveDigest), oldSec, oldSec);
+  utimesSync(blobFile(recentSessionDigest), oldSec, oldSec);
+  utimesSync(blobFile(overCapOldDigest), midSec, midSec);
+  utimesSync(blobFile(inflightDigest), freshSec, freshSec);
+
+  // Stale temp blob older than 1 hour should be swept
+  const staleTemp = join(blobRoot, "00", ".blob-99999-stale");
+  mkdirSync(join(blobRoot, "00"), { recursive: true });
+  writeFileSync(staleTemp, "partial");
+  utimesSync(staleTemp, midSec, midSec);
+
+  // Recent session referencing recentSessionDigest protects it even though blob mtime is 10d old
+  const recentSess = join(sessionsDir, "2026-12-07_recent-1.jsonl");
+  writeFileSync(recentSess, `${JSON.stringify({ type: "custom", customType: "pi-rollback-mutation", data: { before: { kind: "file", blob: recentSessionDigest } } })}\n`);
+  utimesSync(recentSess, freshSec, freshSec);
+
+  const report = pruneSnapshots({
+    layoutRoot,
+    mode: "normal",
+    blobRoot,
+    sessionsDir,
+    protectedBlobs: new Set([protectedActiveDigest]),
+    config: { enabled: true, retentionMs: 7 * DAY, maxBytes: 4500, intervalMs: 0, migrationGraceMs: 0 },
+    dependencies: { now: () => now },
+  });
+
+  assert.deepEqual(report.errors, []);
+  assert.equal(existsSync(blobFile(expiredDigest)), false, "expired unprotected blob removed");
+  assert.equal(existsSync(staleTemp), false, "stale .blob-* temp swept");
+  assert.equal(existsSync(blobFile(overCapOldDigest)), false, "over-cap unprotected blob >1h old evicted");
+  assert.equal(existsSync(blobFile(protectedActiveDigest)), true, "active session blob preserved");
+  assert.equal(existsSync(blobFile(recentSessionDigest)), true, "recent session referenced blob preserved");
+  assert.equal(existsSync(blobFile(inflightDigest)), true, "in-flight (<1h) blob preserved even over cap");
+  assert.equal(report.blobsRemoved, 3);
+  assert.ok((report.blobBytesRemoved ?? 0) >= 4000);
+});
+
+test("storeBlob refreshes mtime when reusing an existing blob older than 1 hour", () => {
+  const dir = root();
+  const payload = Buffer.from("shared-empty-or-common-file");
+  const digest = storeBlob(payload, dir);
+  const path = join(dir, digest.slice(0, 2), digest.slice(2));
+  const twoDaysAgo = (Date.now() - 2 * DAY) / 1000;
+  utimesSync(path, twoDaysAgo, twoDaysAgo);
+
+  const reused = storeBlob(payload, dir);
+  assert.equal(reused, digest);
+  const st = lstatSync(path);
+  assert.ok(Date.now() - st.mtimeMs < 60_000, "reused blob mtime should be refreshed");
 });

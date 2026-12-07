@@ -5,6 +5,7 @@ export const CHECKPOINT_TYPE = "pi-rollback-checkpoint";
 export const MUTATION_TYPE = "pi-rollback-mutation";
 export const RESULT_TYPE = "pi-rollback-result";
 export const REDO_TYPE = "pi-rollback-redo";
+export const STATE_TYPE = "pi-rollback-state";
 export const CONTEXT_MESSAGE_TYPE = "pi-rollback-context";
 export const ROLLBACK_RESULT_EVENT = "pi-rollback:result";
 export const VERSION = 2;
@@ -94,6 +95,12 @@ export interface RedoRecord {
 export interface ActiveRedo {
   entryId: string;
   data: RedoRecord;
+}
+
+export interface RollbackStateRecord {
+  version: 1;
+  enabled: boolean;
+  updatedAt: number;
 }
 
 export interface SessionEntry {

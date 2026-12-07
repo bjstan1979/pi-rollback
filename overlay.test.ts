@@ -10,8 +10,11 @@ import {
   isOverlaySupported,
   parseOverlayBackend,
   parseOverlayEnabled,
+  parseOverlayLimits,
   prepareSshConfigDropins,
   probeOverlaySupport,
+  DEFAULT_MAX_OVERLAY_BYTES,
+  DEFAULT_MAX_OVERLAY_FILES,
 } from "./overlay.js";
 import { captureFileState, restoreFileState } from "./journal.js";
 
@@ -740,4 +743,48 @@ test("execInOverlay strips BASH_ENV across backends so startup scripts cannot cd
       assert.equal(existsSync(res.baseDir), false);
     }
   }
+});
+
+test("parseOverlayLimits honors env > settings > defaults and allows 0 (unlimited)", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-rb-ovl-lim-"));
+  cleanup.push(dir);
+  const settings = join(dir, "settings.json");
+
+  assert.deepEqual(parseOverlayLimits(settings, {}), {
+    maxFiles: DEFAULT_MAX_OVERLAY_FILES,
+    maxBytes: DEFAULT_MAX_OVERLAY_BYTES,
+  });
+
+  writeFileSync(settings, JSON.stringify({ PI_ROLLBACK_MAX_OVERLAY_FILES: 1200, PI_ROLLBACK_MAX_OVERLAY_BYTES: 64 * 1024 * 1024 }));
+  assert.deepEqual(parseOverlayLimits(settings, {}), { maxFiles: 1200, maxBytes: 64 * 1024 * 1024 });
+
+  assert.deepEqual(
+    parseOverlayLimits(settings, { PI_ROLLBACK_MAX_OVERLAY_FILES: "0", PI_ROLLBACK_MAX_OVERLAY_BYTES: "4096" }),
+    { maxFiles: 0, maxBytes: 4096 },
+  );
+
+  // Invalid values fall back to defaults
+  assert.deepEqual(
+    parseOverlayLimits(settings, { PI_ROLLBACK_MAX_OVERLAY_FILES: "-5", PI_ROLLBACK_MAX_OVERLAY_BYTES: "nan" }),
+    { maxFiles: DEFAULT_MAX_OVERLAY_FILES, maxBytes: DEFAULT_MAX_OVERLAY_BYTES },
+  );
+});
+
+test("commitOverlay applies mutations directly without writing blobs when maxFiles or maxBytes is exceeded", () => {
+  const base = mkdtempSync(join(tmpdir(), "pi-rb-ovl-cap-"));
+  cleanup.push(base);
+  const lower = join(base, "lower");
+  const upper = join(base, "upper");
+  const blobs = join(base, "blobs");
+  mkdirSync(join(lower, "old"), { recursive: true });
+  mkdirSync(upper, { recursive: true });
+  for (let i = 0; i < 10; i += 1) writeFileSync(join(lower, "old", `f-${i}.txt`), "x".repeat(100));
+  writeFileSync(join(upper, "new.txt"), "hello\n");
+
+  const res = commitOverlay(lower, upper, ["old"], blobs, { maxFiles: 5, maxBytes: 0 });
+  assert.equal(res.skippedBulk?.reason, "files");
+  assert.equal(res.changes.length, 0);
+  assert.equal(existsSync(join(lower, "old")), false);
+  assert.equal(readFileSync(join(lower, "new.txt"), "utf8"), "hello\n");
+  assert.equal(existsSync(blobs), false);
 });

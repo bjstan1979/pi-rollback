@@ -14,6 +14,7 @@ import {
   renameSync,
   rmSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, win32 } from "node:path";
@@ -58,10 +59,13 @@ export interface AtomicWriteOptions {
   stagingDir?: string;
   tempPrefix?: string;
   refuseSymlink?: boolean;
+  /** Call fsyncSync before atomic rename. Defaults to true; bulk blob commits may set false to avoid per-file journal stalls. */
+  fsync?: boolean;
 }
 
 export function writeAtomicFile(destPath: string, content: Buffer | string, options: AtomicWriteOptions = {}): void {
   const mode = options.mode ?? 0o600;
+  const doFsync = options.fsync !== false;
   const parentDir = dirname(destPath);
   const stagingDir = options.stagingDir ?? parentDir;
   mkdirSync(parentDir, { recursive: true, mode: 0o700 });
@@ -75,7 +79,7 @@ export function writeAtomicFile(destPath: string, content: Buffer | string, opti
     } catch {
       chmodSync(temporary, mode);
     }
-    fsyncSync(fd);
+    if (doFsync) fsyncSync(fd);
   } finally {
     closeSync(fd);
   }
@@ -99,20 +103,32 @@ export function writeAtomicFile(destPath: string, content: Buffer | string, opti
   }
 }
 
-export function storeBlob(content: Buffer, blobRoot = defaultBlobRoot()): string {
+const BLOB_TOUCH_INTERVAL_MS = 60 * 60 * 1_000;
+
+export function storeBlob(content: Buffer, blobRoot = defaultBlobRoot(), options: { fsync?: boolean } = {}): string {
   const blob = createHash("sha256").update(content).digest("hex");
   const path = blobPath(blob, blobRoot);
   let needsWrite = true;
   try {
     const st = lstatSync(path);
-    if (st.isFile() && !st.isSymbolicLink() && st.size === content.length) needsWrite = false;
+    if (st.isFile() && !st.isSymbolicLink() && st.size === content.length) {
+      needsWrite = false;
+      // Keep reused blobs fresh for age-based blob GC without syscall spam on repeated dedup hits.
+      const nowMs = Date.now();
+      if (nowMs - st.mtimeMs > BLOB_TOUCH_INTERVAL_MS) {
+        try {
+          const nowSec = nowMs / 1000;
+          utimesSync(path, nowSec, nowSec);
+        } catch {}
+      }
+    }
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
   }
   if (needsWrite) {
-    // Write + fsync + atomic rename: a crash or full disk mid-write must never
+    // Write + atomic rename (with optional fsync): a crash or full disk mid-write must never
     // leave a truncated blob at the final path.
-    writeAtomicFile(path, content, { mode: 0o600, tempPrefix: `.blob-${process.pid}-` });
+    writeAtomicFile(path, content, { mode: 0o600, tempPrefix: `.blob-${process.pid}-`, fsync: options.fsync });
   }
   return blob;
 }
@@ -127,7 +143,7 @@ export function storeBlob(content: Buffer, blobRoot = defaultBlobRoot()): string
  */
 interface StatMemo { dev: number; ino: number; size: number; mode: number; mtimeMs: number; ctimeMs: number; hashedAt: number; blob: string }
 const statMemo = new Map<string, StatMemo>();
-const STAT_MEMO_LIMIT = 4096;
+const STAT_MEMO_LIMIT = 65_536;
 const RACY_WINDOW_MS = 2_000;
 
 export function clearFileStateCache(): void {
@@ -173,13 +189,14 @@ export function isHcomSandbox(env: NodeJS.ProcessEnv = process.env): boolean {
   return env.HCOM_WORKER_SANDBOX === "workspace" || env.HCOM_WORKER_SANDBOX === "podman-workspace";
 }
 
-export function captureFileState(path: string, blobRoot = defaultBlobRoot()): FileState {
-  let stat: ReturnType<typeof lstatSync>;
+export function captureFileState(path: string, blobRoot = defaultBlobRoot(), options: { fsync?: boolean } = {}): FileState {
+  let stat: ReturnType<typeof lstatSync> | undefined;
   try {
-    stat = lstatSync(path);
+    stat = lstatSync(path, { throwIfNoEntry: false });
   } catch {
     return { kind: "missing" };
   }
+  if (!stat) return { kind: "missing" };
   if (stat.isSymbolicLink()) return { kind: "symlink", target: readlinkSync(path) };
   if (!stat.isFile()) throw new Error(`Rollback supports regular files and symlinks only: ${path}`);
   const mode = stat.mode & 0o777;
@@ -192,8 +209,8 @@ export function captureFileState(path: string, blobRoot = defaultBlobRoot()): Fi
     && memo.hashedAt - stat.mtimeMs > RACY_WINDOW_MS
   ) {
     try {
-      const bst = lstatSync(blobPath(memo.blob, blobRoot));
-      if (bst.isFile() && !bst.isSymbolicLink() && bst.size === stat.size) {
+      const bst = lstatSync(blobPath(memo.blob, blobRoot), { throwIfNoEntry: false });
+      if (bst && bst.isFile() && !bst.isSymbolicLink() && bst.size === stat.size) {
         statMemo.delete(key);
         statMemo.set(key, memo);
         return { kind: "file", blob: memo.blob, mode };
@@ -201,7 +218,7 @@ export function captureFileState(path: string, blobRoot = defaultBlobRoot()): Fi
     } catch {}
   }
   const hashedAt = Date.now();
-  const blob = storeBlob(readFileSync(path), blobRoot);
+  const blob = storeBlob(readFileSync(path), blobRoot, options);
   if (statMemo.size >= STAT_MEMO_LIMIT) {
     const oldest = statMemo.keys().next().value;
     if (oldest !== undefined) statMemo.delete(oldest);
@@ -246,7 +263,12 @@ export function verifyRestoreFileState(path: string, state: FileState, blobRoot 
   verifyBlobIntegrity(state, blobRoot);
 }
 
-export function restoreFileState(path: string, state: FileState, blobRoot = defaultBlobRoot()): void {
+export function restoreFileState(
+  path: string,
+  state: FileState,
+  blobRoot = defaultBlobRoot(),
+  options: { fsync?: boolean } = {},
+): void {
   let existing: ReturnType<typeof lstatSync> | undefined;
   try {
     existing = lstatSync(path);
@@ -278,7 +300,7 @@ export function restoreFileState(path: string, state: FileState, blobRoot = defa
   }
   const content = readFileSync(blobPath(state.blob, blobRoot));
   if (createHash("sha256").update(content).digest("hex") !== state.blob) throw new Error(`Corrupt rollback blob: ${state.blob}`);
-  writeAtomicFile(path, content, { mode: state.mode });
+  writeAtomicFile(path, content, { mode: state.mode, fsync: options.fsync });
 }
 
 /**

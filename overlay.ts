@@ -165,7 +165,7 @@ function makeRemovable(dir: string): void {
   } catch {}
 }
 
-function safeLstat(path: string): ReturnType<typeof lstatSync> | undefined {
+function safeLstat(path: string): Stats | undefined {
   try {
     return lstatSync(path);
   } catch {
@@ -498,6 +498,71 @@ export function parseOverlayEnabled(settingsPath: string, env: NodeJS.ProcessEnv
     } catch {}
   }
   return process.platform === "linux";
+}
+
+export const DEFAULT_MAX_OVERLAY_FILES = 5_000;
+export const DEFAULT_MAX_OVERLAY_BYTES = 256 * 1024 * 1024;
+const BULK_FSYNC_SKIP_THRESHOLD = 32;
+
+export interface OverlayLimits {
+  maxFiles: number;
+  maxBytes: number;
+}
+
+export interface OverlaySkippedBulk {
+  reason: "files" | "bytes";
+  files: number;
+  bytes: number;
+  limit: number;
+}
+
+export interface CommitOverlayOptions {
+  maxFiles?: number;
+  maxBytes?: number;
+  fsync?: boolean;
+}
+
+export interface CommitOverlayResult {
+  changes: OverlayFileChange[];
+  touchedPaths: string[];
+  skippedBulk?: OverlaySkippedBulk;
+}
+
+/**
+ * Resolve PI_ROLLBACK_MAX_OVERLAY_FILES and PI_ROLLBACK_MAX_OVERLAY_BYTES from env (precedence) or settings.json.
+ * `0` disables the respective cap; negative or invalid values fall back to defaults.
+ */
+export function parseOverlayLimits(
+  settingsPath: string,
+  env: NodeJS.ProcessEnv = process.env,
+): OverlayLimits {
+  const parseNonNegInt = (value: unknown): number | undefined => {
+    if (typeof value === "number") return Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+    if (typeof value === "string" && value.trim() !== "") {
+      const parsed = Number(value.trim());
+      return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : undefined;
+    }
+    return undefined;
+  };
+  let settingsRecord: Record<string, unknown> | undefined;
+  if (existsSync(settingsPath)) {
+    try {
+      const parsed: unknown = JSON.parse(readFileSync(settingsPath, "utf8").replace(/^\uFEFF/, ""));
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        settingsRecord = parsed as Record<string, unknown>;
+      }
+    } catch {}
+  }
+  const filesRaw = env.PI_ROLLBACK_MAX_OVERLAY_FILES !== undefined
+    ? env.PI_ROLLBACK_MAX_OVERLAY_FILES
+    : settingsRecord?.PI_ROLLBACK_MAX_OVERLAY_FILES;
+  const bytesRaw = env.PI_ROLLBACK_MAX_OVERLAY_BYTES !== undefined
+    ? env.PI_ROLLBACK_MAX_OVERLAY_BYTES
+    : settingsRecord?.PI_ROLLBACK_MAX_OVERLAY_BYTES;
+  return {
+    maxFiles: parseNonNegInt(filesRaw) ?? DEFAULT_MAX_OVERLAY_FILES,
+    maxBytes: parseNonNegInt(bytesRaw) ?? DEFAULT_MAX_OVERLAY_BYTES,
+  };
 }
 
 /** Whether `cwd` is a valid, safe OverlayFS `lowerdir` (cannot be `/`, pseudo-fs, or contain tmpdir). */
@@ -1166,7 +1231,12 @@ function isRollbackStoreRel(relPath: string): boolean {
 }
 
 /** Recursively collect every file and symlink inside `dir` before removing it, so deletions are rollback-able. */
-function captureDirectoryFilesAsDeleted(dir: string, blobRoot: string, changes: Map<string, OverlayFileChange>): void {
+function captureDirectoryFilesAsDeleted(
+  dir: string,
+  blobRoot: string,
+  changes: Map<string, OverlayFileChange>,
+  blobOptions: { fsync?: boolean },
+): void {
   let entries: string[];
   try {
     entries = readdirSync(dir);
@@ -1177,17 +1247,22 @@ function captureDirectoryFilesAsDeleted(dir: string, blobRoot: string, changes: 
     const full = join(dir, name);
     const st = lstatSync(full);
     if (st.isDirectory()) {
-      captureDirectoryFilesAsDeleted(full, blobRoot, changes);
+      captureDirectoryFilesAsDeleted(full, blobRoot, changes, blobOptions);
     } else if (st.isFile() || st.isSymbolicLink()) {
       if (!changes.has(full)) {
-        const before = captureFileState(full, blobRoot);
+        const before = captureFileState(full, blobRoot, blobOptions);
         changes.set(full, { path: full, before, after: { kind: "missing" } });
       }
     }
   }
 }
 
-function deleteLowerPath(lowerPath: string, blobRoot: string, changes: Map<string, OverlayFileChange>): void {
+function deleteLowerPath(
+  lowerPath: string,
+  blobRoot: string,
+  changes: Map<string, OverlayFileChange>,
+  blobOptions: { fsync?: boolean },
+): void {
   let st: ReturnType<typeof lstatSync> | undefined;
   try {
     st = lstatSync(lowerPath);
@@ -1195,17 +1270,215 @@ function deleteLowerPath(lowerPath: string, blobRoot: string, changes: Map<strin
     return;
   }
   if (st.isDirectory()) {
-    captureDirectoryFilesAsDeleted(lowerPath, blobRoot, changes);
+    captureDirectoryFilesAsDeleted(lowerPath, blobRoot, changes, blobOptions);
     rmSync(lowerPath, { recursive: true, force: true });
   } else if (st.isFile() || st.isSymbolicLink()) {
     if (!changes.has(lowerPath)) {
-      const before = captureFileState(lowerPath, blobRoot);
+      const before = captureFileState(lowerPath, blobRoot, blobOptions);
       changes.set(lowerPath, { path: lowerPath, before, after: { kind: "missing" } });
     }
     rmSync(lowerPath, { force: true });
   } else {
     rmSync(lowerPath, { force: true });
   }
+}
+
+function estimateOverlayCommit(
+  canonicalLower: string,
+  upperDir: string,
+  deletedRelPaths: readonly string[],
+  maxFiles: number,
+  maxBytes: number,
+): { files: number; bytes: number; exceeded?: OverlaySkippedBulk } {
+  let files = 0;
+  let bytes = 0;
+  let exceeded: OverlaySkippedBulk | undefined;
+  const unlimited = maxFiles === 0 && maxBytes === 0;
+  const shouldStop = (): boolean => {
+    if (exceeded) return true;
+    return unlimited && files > BULK_FSYNC_SKIP_THRESHOLD;
+  };
+  const record = (fileBytes: number): boolean => {
+    files += 1;
+    bytes += fileBytes;
+    if (maxFiles > 0 && files > maxFiles) {
+      exceeded = { reason: "files", files, bytes, limit: maxFiles };
+      return true;
+    }
+    if (maxBytes > 0 && bytes > maxBytes) {
+      exceeded = { reason: "bytes", files, bytes, limit: maxBytes };
+      return true;
+    }
+    return shouldStop();
+  };
+  const countLowerTree = (targetPath: string): boolean => {
+    const st = safeLstat(targetPath);
+    if (!st) return false;
+    if (st.isDirectory()) {
+      let entries: string[];
+      try {
+        entries = readdirSync(targetPath);
+      } catch {
+        return false;
+      }
+      for (const name of entries) {
+        if (countLowerTree(join(targetPath, name))) return true;
+      }
+      return false;
+    }
+    if (st.isFile()) return record(st.size);
+    if (st.isSymbolicLink()) return record(0);
+    return false;
+  };
+
+  for (const rel of deletedRelPaths) {
+    if (shouldStop()) break;
+    if (!rel || isRollbackStoreRel(rel)) continue;
+    const lowerPath = resolve(canonicalLower, rel);
+    if (!isWithin(canonicalLower, lowerPath, false)) continue;
+    const upperPath = resolve(upperDir, rel);
+    const ust = safeLstat(upperPath);
+    if (ust && !(ust.isCharacterDevice() && ust.rdev === 0)) continue;
+    if (countLowerTree(lowerPath)) break;
+  }
+
+  const walkUpper = (curUpper: string, curRel: string): boolean => {
+    if (shouldStop()) return true;
+    let entries: string[];
+    try {
+      entries = readdirSync(curUpper);
+    } catch {
+      return false;
+    }
+    for (const name of entries) {
+      if (shouldStop()) return true;
+      const rel = curRel ? join(curRel, name) : name;
+      if (isRollbackStoreRel(rel)) continue;
+      const upperPath = join(curUpper, name);
+      const lowerPath = resolve(canonicalLower, rel);
+      if (!isWithin(canonicalLower, lowerPath, false)) continue;
+      const ust = safeLstat(upperPath);
+      if (!ust) continue;
+      if (ust.isCharacterDevice() && ust.rdev === 0) {
+        if (countLowerTree(lowerPath)) return true;
+        continue;
+      }
+      if (ust.isDirectory()) {
+        const lst = safeLstat(lowerPath);
+        if (lst && !lst.isDirectory()) {
+          if (record(lst.isFile() ? lst.size : 0)) return true;
+        }
+        if (walkUpper(upperPath, rel)) return true;
+        continue;
+      }
+      if (ust.isSymbolicLink()) {
+        const lst = safeLstat(lowerPath);
+        if (lst?.isDirectory()) {
+          if (countLowerTree(lowerPath)) return true;
+        } else if (lst) {
+          if (record(lst.isFile() ? lst.size : 0)) return true;
+        }
+        if (record(0)) return true;
+        continue;
+      }
+      if (ust.isFile()) {
+        const lst = safeLstat(lowerPath);
+        if (lst?.isDirectory()) {
+          if (countLowerTree(lowerPath)) return true;
+        } else if (lst?.isFile()) {
+          if (record(lst.size)) return true;
+        }
+        if (record(ust.size)) return true;
+      }
+    }
+    return shouldStop();
+  };
+
+  if (!shouldStop() && existsSync(upperDir)) walkUpper(upperDir, "");
+  return { files, bytes, exceeded };
+}
+
+/** Apply overlay mutations directly to `canonicalLower` without blob journaling (used when bulk caps trigger). */
+function applyOverlayDirect(
+  canonicalLower: string,
+  upperDir: string,
+  deletedRelPaths: readonly string[],
+): string[] {
+  const touched = new Set<string>();
+  for (const rel of deletedRelPaths) {
+    if (!rel || isRollbackStoreRel(rel)) continue;
+    const lowerPath = resolve(canonicalLower, rel);
+    if (!isWithin(canonicalLower, lowerPath, false)) continue;
+    const upperPath = resolve(upperDir, rel);
+    const ust = safeLstat(upperPath);
+    if (ust && !(ust.isCharacterDevice() && ust.rdev === 0)) continue;
+    if (safeLstat(lowerPath)) {
+      rmSync(lowerPath, { recursive: true, force: true });
+      touched.add(lowerPath);
+    }
+  }
+  const walkUpper = (curUpper: string, curRel: string): void => {
+    for (const name of readdirSync(curUpper)) {
+      const rel = curRel ? join(curRel, name) : name;
+      if (isRollbackStoreRel(rel)) continue;
+      const upperPath = join(curUpper, name);
+      const lowerPath = resolve(canonicalLower, rel);
+      if (!isWithin(canonicalLower, lowerPath, false)) continue;
+      const ust = lstatSync(upperPath);
+      if (ust.isCharacterDevice() && ust.rdev === 0) {
+        rmSync(lowerPath, { recursive: true, force: true });
+        touched.add(lowerPath);
+        continue;
+      }
+      if (ust.isDirectory()) {
+        const dirMode = ust.mode & 0o777;
+        if ((dirMode & 0o700) !== 0o700) chmodSync(upperPath, dirMode | 0o700);
+        let lst = safeLstat(lowerPath);
+        if (lst && !lst.isDirectory()) {
+          rmSync(lowerPath, { recursive: true, force: true });
+          lst = undefined;
+        }
+        const created = !lst;
+        const origLowerMode = lst ? (lst.mode & 0o777) : undefined;
+        if (created) {
+          mkdirSync(lowerPath, { recursive: true, mode: dirMode | 0o700 });
+        } else if (origLowerMode !== undefined && (origLowerMode & 0o700) !== 0o700) {
+          chmodSync(lowerPath, origLowerMode | 0o700);
+        }
+        try {
+          walkUpper(upperPath, rel);
+        } finally {
+          if (created && (dirMode & 0o700) !== 0o700) {
+            chmodSync(lowerPath, dirMode);
+          } else if (!created && origLowerMode !== undefined && dirMode !== origLowerMode) {
+            chmodSync(lowerPath, dirMode);
+          } else if (!created && origLowerMode !== undefined && (origLowerMode & 0o700) !== 0o700) {
+            chmodSync(lowerPath, origLowerMode);
+          }
+        }
+        continue;
+      }
+      if (ust.isSymbolicLink()) {
+        const target = readlinkSync(upperPath);
+        if (safeLstat(lowerPath)) rmSync(lowerPath, { recursive: true, force: true });
+        mkdirSync(dirname(lowerPath), { recursive: true });
+        symlinkSync(target, lowerPath);
+        touched.add(lowerPath);
+        continue;
+      }
+      if (ust.isFile()) {
+        const fileMode = ust.mode & 0o777;
+        if ((fileMode & 0o400) === 0) chmodSync(upperPath, fileMode | 0o400);
+        const lst = safeLstat(lowerPath);
+        if (lst && !lst.isFile()) rmSync(lowerPath, { recursive: true, force: true });
+        const content = readFileSync(upperPath);
+        writeAtomicFile(lowerPath, content, { mode: fileMode, tempPrefix: `.${basename(lowerPath)}.pi-ovl-`, fsync: false });
+        touched.add(lowerPath);
+      }
+    }
+  };
+  if (existsSync(upperDir)) walkUpper(upperDir, "");
+  return [...touched];
 }
 
 /**
@@ -1218,8 +1491,18 @@ export function commitOverlay(
   upperDir: string,
   deletedRelPaths: readonly string[],
   blobRoot = defaultBlobRoot(),
-): { changes: OverlayFileChange[]; touchedPaths: string[] } {
+  options: CommitOverlayOptions = {},
+): CommitOverlayResult {
   const canonicalLower = realpathSync(lowerDir);
+  const maxFiles = options.maxFiles ?? DEFAULT_MAX_OVERLAY_FILES;
+  const maxBytes = options.maxBytes ?? DEFAULT_MAX_OVERLAY_BYTES;
+  const estimate = estimateOverlayCommit(canonicalLower, upperDir, deletedRelPaths, maxFiles, maxBytes);
+  if (estimate.exceeded) {
+    const touchedPaths = applyOverlayDirect(canonicalLower, upperDir, deletedRelPaths);
+    return { changes: [], touchedPaths, skippedBulk: estimate.exceeded };
+  }
+  const useFsync = options.fsync ?? (estimate.files <= BULK_FSYNC_SKIP_THRESHOLD);
+  const blobOptions = { fsync: useFsync };
   const changes = new Map<string, OverlayFileChange>();
   const touched = new Set<string>();
 
@@ -1255,7 +1538,7 @@ export function commitOverlay(
       upperExists = !(ust.isCharacterDevice() && ust.rdev === 0);
     } catch {}
     if (upperExists) continue;
-    deleteLowerPath(lowerPath, blobRoot, changes);
+    deleteLowerPath(lowerPath, blobRoot, changes, blobOptions);
     touched.add(lowerPath);
   }
 
@@ -1272,7 +1555,7 @@ export function commitOverlay(
 
       // OverlayFS whiteout (char device 0:0): path was deleted.
       if (ust.isCharacterDevice() && ust.rdev === 0) {
-        deleteLowerPath(lowerPath, blobRoot, changes);
+        deleteLowerPath(lowerPath, blobRoot, changes, blobOptions);
         touched.add(lowerPath);
         continue;
       }
@@ -1286,7 +1569,7 @@ export function commitOverlay(
         try { lst = lstatSync(lowerPath); } catch {}
         if (lst && !lst.isDirectory()) {
           // Regular file or symlink replaced by a directory.
-          deleteLowerPath(lowerPath, blobRoot, changes);
+          deleteLowerPath(lowerPath, blobRoot, changes, blobOptions);
           lst = undefined;
         }
         const created = !lst;
@@ -1317,11 +1600,11 @@ export function commitOverlay(
         try { lst = lstatSync(lowerPath); } catch {}
         let before: FileState;
         if (lst?.isDirectory()) {
-          captureDirectoryFilesAsDeleted(lowerPath, blobRoot, changes);
+          captureDirectoryFilesAsDeleted(lowerPath, blobRoot, changes, blobOptions);
           rmSync(lowerPath, { recursive: true, force: true });
           before = { kind: "missing" };
         } else if (lst) {
-          before = changes.get(lowerPath)?.before ?? captureFileState(lowerPath, blobRoot);
+          before = changes.get(lowerPath)?.before ?? captureFileState(lowerPath, blobRoot, blobOptions);
           // Record pre-state before mutating lowerPath so rollbackPartialCommit recovers it on failure.
           changes.set(lowerPath, { path: lowerPath, before, after: { kind: "missing" } });
           rmSync(lowerPath, { force: true });
@@ -1348,12 +1631,12 @@ export function commitOverlay(
         let before: FileState;
         if (lst?.isDirectory()) {
           // Directory replaced by a regular file.
-          captureDirectoryFilesAsDeleted(lowerPath, blobRoot, changes);
+          captureDirectoryFilesAsDeleted(lowerPath, blobRoot, changes, blobOptions);
           rmSync(lowerPath, { recursive: true, force: true });
           before = { kind: "missing" };
           changes.set(lowerPath, { path: lowerPath, before, after: { kind: "missing" } });
         } else if (lst?.isFile() || lst?.isSymbolicLink()) {
-          before = changes.get(lowerPath)?.before ?? captureFileState(lowerPath, blobRoot);
+          before = changes.get(lowerPath)?.before ?? captureFileState(lowerPath, blobRoot, blobOptions);
           // Record pre-state before mutating lowerPath so rollbackPartialCommit recovers it on failure.
           changes.set(lowerPath, { path: lowerPath, before, after: { kind: "missing" } });
           if (lst.isSymbolicLink()) rmSync(lowerPath, { force: true });
@@ -1363,8 +1646,8 @@ export function commitOverlay(
           if (lst) rmSync(lowerPath, { force: true });
         }
         const content = readFileSync(upperPath);
-        writeAtomicFile(lowerPath, content, { mode: fileMode, tempPrefix: `.${basename(lowerPath)}.pi-ovl-` });
-        const after: FileState = { kind: "file", blob: storeBlob(content, blobRoot), mode: fileMode };
+        writeAtomicFile(lowerPath, content, { mode: fileMode, tempPrefix: `.${basename(lowerPath)}.pi-ovl-`, fsync: useFsync });
+        const after: FileState = { kind: "file", blob: storeBlob(content, blobRoot, blobOptions), mode: fileMode };
         touched.add(lowerPath);
         if (!sameFileState(before, after)) {
           changes.set(lowerPath, { path: lowerPath, before, after });

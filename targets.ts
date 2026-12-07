@@ -6,6 +6,7 @@ import {
   REDO_TYPE,
   RESULT_TYPE,
   RUN_START_LABEL,
+  STATE_TYPE,
   TURN_END_LABEL,
   VERSION,
   isRunStartLabel,
@@ -19,6 +20,7 @@ import {
   type RestoreOption,
   type RollbackArgs,
   type RollbackResult,
+  type RollbackStateRecord,
   type SessionEntry,
 } from "./types.js";
 
@@ -69,6 +71,28 @@ export function activeRedo(ctx: BranchContext): ActiveRedo | undefined {
     && (item.data as RedoRecord | undefined)?.version === 1
   );
   return entry ? { entryId: entry.id, data: entry.data as RedoRecord } : undefined;
+}
+
+export function rollbackEnabledState(ctx: BranchContext): boolean {
+  const entries = activeEntries(ctx);
+  for (let i = entries.length - 1; i >= 0; i -= 1) {
+    const item = entries[i];
+    if (item?.type !== "custom" || item.customType !== STATE_TYPE) continue;
+    const data = item.data as Partial<RollbackStateRecord> | undefined;
+    if (data?.version === 1 && typeof data.enabled === "boolean") return data.enabled;
+  }
+  return true;
+}
+
+export type RollbackControlCommand = "disable" | "enable" | "status";
+
+/** Match bare control subcommands (/rollback disable|off|enable|on|status); `label:<name>` bypasses this. */
+export function parseRollbackControlCommand(raw: string): RollbackControlCommand | undefined {
+  const input = raw.trim().toLowerCase();
+  if (input === "disable" || input === "off") return "disable";
+  if (input === "enable" || input === "on") return "enable";
+  if (input === "status") return "status";
+  return undefined;
 }
 
 export function currentSeq(ctx: BranchContext): number {
