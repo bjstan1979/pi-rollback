@@ -425,14 +425,28 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
     } catch {}
   };
 
-  const appendMutationRecord = (
+  type PendingMutationRecord =
+    | Omit<FileMutation, "version" | "seq" | "createdAt">
+    | Omit<RootMutation, "version" | "seq" | "createdAt">;
+
+  const appendMutationRecords = (
     ctx: CheckpointContext,
-    mutation: Omit<FileMutation, "version" | "seq" | "createdAt"> | Omit<RootMutation, "version" | "seq" | "createdAt">,
-  ): Mutation => {
-    const entry = { ...mutation, version: VERSION, seq: currentSeq(ctx) + 1, createdAt: Date.now() } as Mutation;
-    pi.appendEntry(MUTATION_TYPE, entry);
-    if (entry.kind === "file") touchSessionActivityIfPresent(ctx);
-    return entry;
+    records: readonly PendingMutationRecord[],
+  ): Mutation[] => {
+    if (!records.length) return [];
+    let seq = currentSeq(ctx);
+    const createdAt = Date.now();
+    let hasFileMutation = false;
+    const appended: Mutation[] = [];
+    for (const mutation of records) {
+      seq += 1;
+      const entry = { ...mutation, version: VERSION, seq, createdAt } as Mutation;
+      pi.appendEntry(MUTATION_TYPE, entry);
+      if (entry.kind === "file") hasFileMutation = true;
+      appended.push(entry);
+    }
+    if (hasFileMutation) touchSessionActivityIfPresent(ctx);
+    return appended;
   };
 
   const executePrune = async (ctx: CheckpointContext, honorInterval: boolean, notifyResult = true): Promise<PruneReport | undefined> => {
@@ -472,28 +486,32 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
   };
 
   const flushPendingFiles = (ctx: CheckpointContext, onlyOrigin?: "tool" | "bash"): void => {
+    const batch: PendingMutationRecord[] = [];
     for (const [key, item] of [...pendingFiles.entries()]) {
       if (onlyOrigin && item.origin !== onlyOrigin) continue;
       pendingFiles.delete(key);
       try {
         const after = captureFileState(item.path, options.blobRoot);
-        if (!sameFileState(item.before, after)) appendMutationRecord(ctx, { kind: "file", path: item.path, before: item.before, after, source: "tool" });
+        if (!sameFileState(item.before, after)) batch.push({ kind: "file", path: item.path, before: item.before, after, source: "tool" });
       } catch (error) {
         notify(ctx, `Rollback could not record ${item.path}: ${String(error)}`);
       }
     }
+    appendMutationRecords(ctx, batch);
   };
 
   const flushPending = async (ctx: CheckpointContext): Promise<void> => {
     flushPendingFiles(ctx);
+    const batch: PendingMutationRecord[] = [];
     for (const item of pendingRoots.values()) {
       try {
         const after = await capture(pi, item.root, item.storeBase, extraStores);
-        if (item.before !== after) appendMutationRecord(ctx, { kind: "root", root: item.root, before: item.before, after, storeBase: item.storeBase, source: "bash" });
+        if (item.before !== after) batch.push({ kind: "root", root: item.root, before: item.before, after, storeBase: item.storeBase, source: "bash" });
       } catch (error) {
         notify(ctx, `Rollback could not record bash root ${item.root}: ${String(error)}`);
       }
     }
+    appendMutationRecords(ctx, batch);
     pendingRoots.clear();
   };
 
@@ -525,14 +543,16 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
     for (const item of mutations(ctx)) {
       if (item.kind === "file") latestFiles.set(item.path, item.after);
     }
+    const batch: PendingMutationRecord[] = [];
     for (const [path, before] of latestFiles) {
       try {
         const after = captureFileState(path, options.blobRoot);
-        if (!sameFileState(before, after)) appendMutationRecord(ctx, { kind: "file", path, before, after, source: "external" });
+        if (!sameFileState(before, after)) batch.push({ kind: "file", path, before, after, source: "external" });
       } catch (error) {
         notify(ctx, `Rollback could not inspect ${path}: ${String(error)}`);
       }
     }
+    appendMutationRecords(ctx, batch);
   };
 
   pi.on("tool_call", async (event, ctx) => {
@@ -1192,15 +1212,13 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
               pendingRoots.delete(canonicalCwd);
               const { changes, touchedPaths } = commitOverlay(canonicalCwd, ovl.upperDir, ovl.deletedRelPaths, options.blobRoot);
               for (const p of touchedPaths) pendingFiles.delete(p);
-              for (const change of changes) {
-                appendMutationRecord(ctx, {
-                  kind: "file",
-                  path: change.path,
-                  before: change.before,
-                  after: change.after,
-                  source: "tool",
-                });
-              }
+              appendMutationRecords(ctx, changes.map((change) => ({
+                kind: "file" as const,
+                path: change.path,
+                before: change.before,
+                after: change.after,
+                source: "tool" as const,
+              })));
               return { exitCode: ovl.exitCode };
             } finally {
               ovl.cleanup();

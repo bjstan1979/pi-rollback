@@ -30,6 +30,7 @@ import {
   restoreFileState as restoreState,
   type FileState,
 } from "./journal.js";
+import { currentSeq, mutations } from "./targets.js";
 
 const cleanup: string[] = [];
 const testLayouts = new Map<string, string>();
@@ -2121,4 +2122,58 @@ test("regression: isDestructiveCommand handles escaped/quoted rm and git -C rese
   const paths = listed.stdout.split("\0").filter(Boolean);
   assert.equal(paths.includes("app.txt"), true);
   assert.equal(paths.some((p) => p.startsWith("custom-layout/")), false);
+});
+
+test("regression: currentSeq scans without sorting and bulk overlay mutations append in O(1) branch scans", async () => {
+  // 1. currentSeq and mutations handle out-of-order entries without mutating or losing max seq.
+  const outOfOrderCtx = {
+    sessionManager: {
+      getBranch: () => [
+        { id: "e1", type: "custom", parentId: null, customType: "pi-rollback-mutation", data: { version: 2, kind: "file", seq: 7, path: "/a", before: { kind: "missing" }, after: { kind: "missing" }, source: "tool", createdAt: 0 } },
+        { id: "e2", type: "custom", parentId: "e1", customType: "pi-rollback-mutation", data: { version: 2, kind: "file", seq: 3, path: "/b", before: { kind: "missing" }, after: { kind: "missing" }, source: "tool", createdAt: 0 } },
+      ],
+    },
+  };
+  assert.equal(currentSeq(outOfOrderCtx as any), 7);
+  assert.deepEqual(mutations(outOfOrderCtx as any).map((item) => item.seq), [3, 7]);
+
+  // 2. Bulk OverlayFS deletion scans branch once for the whole batch instead of O(N) times.
+  if (process.platform === "linux") {
+    const cwd = mkdtempSync(join(tmpdir(), "pi-rb-bulk-seq-"));
+    cleanup.push(cwd);
+    const bulkDir = join(cwd, "bulk");
+    mkdirSync(bulkDir, { recursive: true });
+    const total = 400;
+    for (let i = 0; i < total; i += 1) writeFileSync(join(bulkDir, `f-${i}.txt`), `payload-${i}\n`);
+
+    const run = harness(cwd, { overlayBash: true });
+    if (run.toolDefs.bash) {
+      await run.handlers.agent_start!({}, run.ctx);
+      await run.handlers.turn_start!({ turnIndex: 0 }, run.ctx);
+      await run.handlers.tool_call!({ toolName: "bash", input: { command: "rm -rf bulk" } }, run.ctx);
+
+      const origGetBranch = run.ctx.sessionManager.getBranch;
+      let branchCalls = 0;
+      run.ctx.sessionManager.getBranch = () => {
+        branchCalls += 1;
+        return origGetBranch();
+      };
+
+      await run.toolDefs.bash.execute("call-bulk", { command: "rm -rf bulk" }, undefined, undefined, run.ctx);
+
+      assert.equal(existsSync(bulkDir), false);
+      assert.ok(branchCalls <= 5, `expected O(1) getBranch scans during bulk overlay commit, got ${branchCalls}`);
+      const recordedSeqs = run.entries
+        .filter((entry) => entry.customType === "pi-rollback-mutation")
+        .map((entry) => entry.data.seq as number);
+      assert.equal(recordedSeqs.length, total);
+      assert.equal(recordedSeqs[0], 1);
+      assert.equal(recordedSeqs.at(-1), total);
+
+      await run.handlers.turn_end!({ turnIndex: 0 }, run.ctx);
+      await run.commands.rollback!("turn 1", run.ctx);
+      assert.equal(readFileSync(join(bulkDir, "f-0.txt"), "utf8"), "payload-0\n");
+      assert.equal(readFileSync(join(bulkDir, `f-${total - 1}.txt`), "utf8"), `payload-${total - 1}\n`);
+    }
+  }
 });

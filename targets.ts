@@ -33,9 +33,19 @@ function dataEntries<T>(ctx: BranchContext, customType: string): T[] {
 }
 
 export function mutations(ctx: BranchContext): Mutation[] {
-  return dataEntries<Mutation>(ctx, MUTATION_TYPE)
-    .filter((item) => item?.version === VERSION && (item.kind === "file" || item.kind === "root"))
-    .sort((a, b) => a.seq - b.seq);
+  const result: Mutation[] = [];
+  let prevSeq = -Infinity;
+  let sorted = true;
+  for (const entry of activeEntries(ctx)) {
+    if (entry.type !== "custom" || entry.customType !== MUTATION_TYPE) continue;
+    const item = entry.data as Partial<Mutation> | undefined;
+    if (item?.version !== VERSION || (item.kind !== "file" && item.kind !== "root")) continue;
+    const mutation = item as Mutation;
+    if (mutation.seq < prevSeq) sorted = false;
+    prevSeq = mutation.seq;
+    result.push(mutation);
+  }
+  return sorted ? result : result.sort((a, b) => a.seq - b.seq);
 }
 
 /** Return checkpoints in causal session-branch order (immune to wall-clock skew). */
@@ -62,7 +72,20 @@ export function activeRedo(ctx: BranchContext): ActiveRedo | undefined {
 }
 
 export function currentSeq(ctx: BranchContext): number {
-  return mutations(ctx).reduce((max, item) => Math.max(max, item.seq), 0);
+  let max = 0;
+  for (const entry of activeEntries(ctx)) {
+    if (entry.type !== "custom" || entry.customType !== MUTATION_TYPE) continue;
+    const item = entry.data as Partial<Mutation> | undefined;
+    if (
+      item?.version === VERSION
+      && (item.kind === "file" || item.kind === "root")
+      && typeof item.seq === "number"
+      && item.seq > max
+    ) {
+      max = item.seq;
+    }
+  }
+  return max;
 }
 
 export function latestRollbackResult(entries: readonly SessionEntry[]): { entryId: string; data: RollbackResult } | undefined {
