@@ -373,7 +373,7 @@ function yieldEventLoop(): Promise<void> {
 }
 
 function normalizeGapReason(raw: string | undefined): RollbackGapRecord["reason"] {
-  if (raw === "bulk-cap" || raw === "network-mount" || raw === "large-file" || raw === "disabled") {
+  if (raw === "bulk-cap" || raw === "network-mount" || raw === "large-file" || raw === "disabled" || raw === "tracee-read-denied") {
     return raw;
   }
   return "bulk-cap";

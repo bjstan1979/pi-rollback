@@ -1713,7 +1713,9 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
               );
             } else {
               appendFileBatch(ctx, res.changes, res.createdDirs, "tool");
-              const nonBulkGaps = res.gaps.filter((g) => g.reason === "network-mount" || g.reason === "large-file");
+              const nonBulkGaps = res.gaps.filter(
+                (g) => g.reason === "network-mount" || g.reason === "large-file" || g.reason === "tracee-read-denied",
+              );
               if (nonBulkGaps.length && ctx.hasUI) {
                 const details = nonBulkGaps.slice(0, 3).map((g) => g.detail).join(", ");
                 const more = nonBulkGaps.length > 3 ? ` (+${nonBulkGaps.length - 3} more)` : "";

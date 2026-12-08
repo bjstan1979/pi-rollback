@@ -67,6 +67,9 @@
 #ifndef SECCOMP_USER_NOTIF_FLAG_CONTINUE
 #define SECCOMP_USER_NOTIF_FLAG_CONTINUE (1UL << 0)
 #endif
+#ifndef PR_SET_CHILD_SUBREAPER
+#define PR_SET_CHILD_SUBREAPER 36
+#endif
 #ifndef __NR_fchmodat2
 #if defined(__x86_64__)
 #define __NR_fchmodat2 452
@@ -693,7 +696,12 @@ static bool read_tracee_bytes(int notif_fd, uint64_t id, pid_t pid, uint64_t add
     struct iovec local = { .iov_base = dst, .iov_len = len };
     struct iovec remote = { .iov_base = (void *)(uintptr_t)addr, .iov_len = len };
     ssize_t n = process_vm_readv(pid, &local, 1, &remote, 1, 0);
-    if (n != (ssize_t)len) return false;
+    if (n != (ssize_t)len) {
+        if (n < 0 && (errno == EPERM || errno == EACCES)) {
+            record_gap("tracee-read-denied", "seccomp tracee memory read denied (EPERM/YAMA)");
+        }
+        return false;
+    }
     return notif_still_valid(notif_fd, id);
 }
 
@@ -711,7 +719,12 @@ static bool read_tracee_string(int notif_fd, uint64_t id, pid_t pid, uint64_t ad
         struct iovec local = { .iov_base = out + pos, .iov_len = chunk };
         struct iovec remote = { .iov_base = (void *)(uintptr_t)cur_addr, .iov_len = chunk };
         ssize_t n = process_vm_readv(pid, &local, 1, &remote, 1, 0);
-        if (n <= 0) return false;
+        if (n <= 0) {
+            if (n < 0 && (errno == EPERM || errno == EACCES)) {
+                record_gap("tracee-read-denied", "seccomp tracee memory read denied (EPERM/YAMA)");
+            }
+            return false;
+        }
         void *nul = memchr(out + pos, '\0', (size_t)n);
         if (nul) {
             return notif_still_valid(notif_fd, id);
@@ -829,7 +842,12 @@ static bool resolve_fd_path(pid_t pid, int fd, char *out, size_t out_sz) {
         snprintf(proc_link, sizeof(proc_link), "/proc/%d/fd/%d", (int)pid, fd);
     }
     ssize_t n = readlink(proc_link, out, out_sz - 1);
-    if (n <= 0) return false;
+    if (n <= 0) {
+        if (n < 0 && (errno == EPERM || errno == EACCES)) {
+            record_gap("tracee-read-denied", "seccomp tracee /proc fd read denied (EPERM/YAMA)");
+        }
+        return false;
+    }
     out[n] = '\0';
     if (out[0] != '/') return false;
     return true;
@@ -1815,6 +1833,11 @@ int main(int argc, char **argv) {
     strset_init(&G.created_dir_set, 64);
     strset_init(&G.gap_dedup, 32);
 
+    /* Retain orphaned background grandchildren inside our descendant tree so YAMA
+     * ptrace_scope=1 continues permitting process_vm_readv() and /proc/<pid> reads
+     * after the main bash child exits. */
+    prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
+
     bool use_trace = false;
     if (strcmp(backend_pref, "trace") == 0) {
         use_trace = true;
@@ -1932,9 +1955,12 @@ int main(int argc, char **argv) {
     };
 
     for (;;) {
-        if (!child_exited) {
-            pid_t w = waitpid(pid, &child_status, WNOHANG);
-            if (w == pid) {
+        for (;;) {
+            int st = 0;
+            pid_t w = waitpid(-1, &st, WNOHANG);
+            if (w <= 0) break;
+            if (w == pid && !child_exited) {
+                child_status = st;
                 child_exited = true;
                 exit_time_ms = monotonic_ms();
             }
@@ -1990,10 +2016,15 @@ int main(int argc, char **argv) {
         if (!child_exited && sig_fd >= 0 && (pfds[1].revents & POLLIN)) {
             struct signalfd_siginfo si;
             while (read(sig_fd, &si, sizeof(si)) > 0) {}
-            pid_t w = waitpid(pid, &child_status, WNOHANG);
-            if (w == pid) {
-                child_exited = true;
-                exit_time_ms = monotonic_ms();
+            for (;;) {
+                int st = 0;
+                pid_t w = waitpid(-1, &st, WNOHANG);
+                if (w <= 0) break;
+                if (w == pid && !child_exited) {
+                    child_status = st;
+                    child_exited = true;
+                    exit_time_ms = monotonic_ms();
+                }
             }
         }
         if (pfds[0].revents & (POLLHUP | POLLERR | POLLNVAL)) {
@@ -2005,6 +2036,7 @@ int main(int argc, char **argv) {
     if (!child_exited) {
         while (waitpid(pid, &child_status, 0) < 0 && errno == EINTR) {}
     }
+    while (waitpid(-1, NULL, WNOHANG) > 0) {}
     close(notif_fd);
     free(req);
     free(resp);

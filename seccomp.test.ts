@@ -105,6 +105,7 @@ test("finalizeSeccompReport filters transient no-ops, enforces after large-file 
       gaps: [
         { reason: "network-mount", detail: "network mount (/mnt/nas/AI)" },
         { reason: "network-mount", detail: "network mount (/mnt/nas/AI)" },
+        { reason: "tracee-read-denied", detail: "seccomp tracee memory read denied (EPERM/YAMA)" },
       ],
     },
     blobs,
@@ -114,9 +115,10 @@ test("finalizeSeccompReport filters transient no-ops, enforces after large-file 
   assert.equal(finalized.changes.length, 1);
   assert.equal(finalized.changes[0]!.path, modified);
   assert.deepEqual(finalized.createdDirs, [keptDir]);
-  assert.equal(finalized.gaps.length, 2);
+  assert.equal(finalized.gaps.length, 3);
   assert.equal(finalized.gaps.some((g) => g.reason === "network-mount"), true);
   assert.equal(finalized.gaps.some((g) => g.reason === "large-file" && g.detail.includes("huge-new.bin")), true);
+  assert.equal(finalized.gaps.some((g) => g.reason === "tracee-read-denied"), true);
 });
 
 test("execWithSeccompCow captures cross-directory writes, dir rename, symlinks, large-file cap, ignores, and transactional abort", async () => {
@@ -303,4 +305,39 @@ test("execWithSeccompCow drains fast background grandchildren without ENOSYS and
     stillAlive = false;
   }
   assert.equal(stillAlive, false, `lingering background grandchild pid ${daemonPid} must be terminated on supervisor exit`);
+
+  // 3. Explicitly verify unprivileged mode under YAMA ptrace_scope=1 (PR_SET_CHILD_SUBREAPER):
+  // orphaned background grandchild must remain readable via process_vm_readv and /proc/<pid>
+  // even after main bash exits without CAP_SYS_PTRACE.
+  if (process.getuid?.() !== 0 && probe.binaryPath) {
+    const unprivBgFile = join(cwd, "unpriv-bg.txt");
+    const unprivRes = await execWithSeccompCow(
+      `(sleep 0.06; echo from-unpriv-bg > unpriv-bg.txt) >/dev/null 2>&1 &`,
+      cwd,
+      {
+        onData: () => {},
+        blobRoot: blobs,
+        binaryPath: probe.binaryPath,
+        mode: "unprivileged",
+        backend: probe.backend,
+      },
+    );
+    assert.equal(unprivRes.exitCode, 0);
+    assert.equal(existsSync(unprivBgFile), true, "unprivileged background grandchild write must succeed");
+    assert.equal(readFileSync(unprivBgFile, "utf8"), "from-unpriv-bg\n");
+    assert.equal(
+      unprivRes.changes.some((c) => c.path === realpathSync(unprivBgFile)),
+      true,
+      "unprivileged background grandchild write must be captured under YAMA ptrace_scope=1",
+    );
+    assert.equal(
+      unprivRes.gaps.some((g) => g.reason === "tracee-read-denied"),
+      false,
+      `unexpected tracee-read-denied gap in unprivileged mode: ${JSON.stringify(unprivRes.gaps)}`,
+    );
+    for (let i = unprivRes.changes.length - 1; i >= 0; i -= 1) {
+      restoreFileState(unprivRes.changes[i]!.path, unprivRes.changes[i]!.before, blobs);
+    }
+    assert.equal(existsSync(unprivBgFile), false);
+  }
 });
