@@ -1474,13 +1474,62 @@ static void drop_child_privileges(void) {
 
 static bool apply_env_file(const char *env_path);
 
+static int64_t monotonic_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000 + (int64_t)(ts.tv_nsec / 1000000);
+}
+
+typedef struct {
+    pid_t *items;
+    size_t count;
+    size_t cap;
+} PidList;
+
+static void pidlist_add(PidList *list, pid_t tid) {
+    if (tid <= 0) return;
+    for (size_t i = 0; i < list->count; ++i) {
+        if (list->items[i] == tid) return;
+    }
+    if (list->count == list->cap) {
+        size_t next = list->cap ? list->cap * 2 : 16;
+        pid_t *grown = realloc(list->items, next * sizeof(pid_t));
+        if (!grown) return;
+        list->items = grown;
+        list->cap = next;
+    }
+    list->items[list->count++] = tid;
+}
+
+static void pidlist_remove(PidList *list, pid_t tid) {
+    for (size_t i = 0; i < list->count; ++i) {
+        if (list->items[i] == tid) {
+            list->items[i] = list->items[list->count - 1];
+            list->count -= 1;
+            return;
+        }
+    }
+}
+
+static void pidlist_signal_all(const PidList *list, int sig) {
+    for (size_t i = 0; i < list->count; ++i) {
+        if (list->items[i] > 0) kill(list->items[i], sig);
+    }
+}
+
 static int run_trace_backend(int cmd_idx, char **argv) {
+    sigset_t chld_mask;
+    sigemptyset(&chld_mask);
+    sigaddset(&chld_mask, SIGCHLD);
+    sigprocmask(SIG_BLOCK, &chld_mask, NULL);
+
     pid_t pid = fork();
     if (pid < 0) {
         perror("fork");
         return 125;
     }
     if (pid == 0) {
+        sigprocmask(SIG_UNBLOCK, &chld_mask, NULL);
         setpgid(0, 0);
         if (G.env_file) {
             if (!apply_env_file(G.env_file)) _exit(125);
@@ -1535,26 +1584,85 @@ static int run_trace_backend(int cmd_idx, char **argv) {
     snprintf(tid_key, sizeof(tid_key), "%d", (int)pid);
     strset_add(&seen_tids, tid_key);
 
+    PidList live_tids = {0};
+    pidlist_add(&live_tids, pid);
+
     ptrace(PTRACE_CONT, pid, 0, 0);
 
     int child_status = 0;
     bool main_exited = false;
+    bool sent_term = false;
+    bool sent_kill = false;
+    int64_t exit_time_ms = 0;
+    int sig_fd = -1;
+
     for (;;) {
-        pid_t tid = waitpid(-1, &status, __WALL);
+        int wflags = __WALL | (main_exited ? WNOHANG : 0);
+        pid_t tid = waitpid(-1, &status, wflags);
         if (tid < 0) {
             if (errno == EINTR) continue;
-            break; /* ECHILD */
+            break; /* ECHILD: all tracees have exited */
         }
+        if (tid == 0) {
+            /* main_exited is true and at least one background descendant is still alive */
+            int64_t drain_ms = g_got_signal ? 0 : 250;
+            int64_t term_grace_ms = g_got_signal ? 200 : 500;
+            int64_t kill_grace_ms = 250;
+            int64_t total_ms = drain_ms + term_grace_ms + kill_grace_ms;
+            int64_t elapsed = monotonic_ms() - exit_time_ms;
+
+            if (!sent_term && elapsed >= drain_ms) {
+                sent_term = true;
+                kill(-pid, SIGTERM);
+                pidlist_signal_all(&live_tids, SIGTERM);
+            }
+            if (!sent_kill && elapsed >= drain_ms + term_grace_ms) {
+                sent_kill = true;
+                kill(-pid, SIGKILL);
+                pidlist_signal_all(&live_tids, SIGKILL);
+            }
+            if (elapsed >= total_ms) {
+                break;
+            }
+
+            int64_t next_deadline = !sent_term
+                ? drain_ms
+                : (!sent_kill ? drain_ms + term_grace_ms : total_ms);
+            int wait_ms = (int)(next_deadline - elapsed);
+            if (wait_ms < 1) wait_ms = 1;
+            if (sig_fd >= 0) {
+                struct pollfd spfd = { .fd = sig_fd, .events = POLLIN, .revents = 0 };
+                int pr = poll(&spfd, 1, wait_ms);
+                if (pr > 0 && (spfd.revents & POLLIN)) {
+                    struct signalfd_siginfo si;
+                    while (read(sig_fd, &si, sizeof(si)) > 0) {}
+                }
+            } else {
+                struct timespec ts = { .tv_sec = 0, .tv_nsec = (wait_ms > 20 ? 20 : wait_ms) * 1000000L };
+                nanosleep(&ts, NULL);
+            }
+            continue;
+        }
+
         if (WIFEXITED(status) || WIFSIGNALED(status)) {
+            pidlist_remove(&live_tids, tid);
             if (tid == pid) {
                 child_status = status;
                 main_exited = true;
-                break;
+                exit_time_ms = monotonic_ms();
+                if (sig_fd < 0) {
+                    sig_fd = signalfd(-1, &chld_mask, SFD_NONBLOCK | SFD_CLOEXEC);
+                    if (sig_fd >= 0) {
+                        struct signalfd_siginfo si;
+                        while (read(sig_fd, &si, sizeof(si)) > 0) {}
+                    }
+                }
             }
             continue;
         }
         if (!WIFSTOPPED(status)) continue;
 
+        pidlist_add(&live_tids, tid);
         int sig = WSTOPSIG(status);
         unsigned int event = (unsigned int)status >> 16;
 
@@ -1566,6 +1674,12 @@ static int run_trace_backend(int cmd_idx, char **argv) {
             }
             ptrace(PTRACE_CONT, tid, 0, 0);
         } else if (sig == SIGTRAP && (event == PTRACE_EVENT_FORK || event == PTRACE_EVENT_VFORK || event == PTRACE_EVENT_CLONE || event == PTRACE_EVENT_EXEC)) {
+            if (event == PTRACE_EVENT_FORK || event == PTRACE_EVENT_VFORK || event == PTRACE_EVENT_CLONE) {
+                unsigned long new_pid = 0;
+                if (ptrace(PTRACE_GETEVENTMSG, tid, 0, &new_pid) == 0 && new_pid > 0) {
+                    pidlist_add(&live_tids, (pid_t)new_pid);
+                }
+            }
             ptrace(PTRACE_CONT, tid, 0, 0);
         } else if (sig == SIGSTOP) {
             snprintf(tid_key, sizeof(tid_key), "%d", (int)tid);
@@ -1580,6 +1694,8 @@ static int run_trace_backend(int cmd_idx, char **argv) {
         }
     }
 
+    if (sig_fd >= 0) close(sig_fd);
+    free(live_tids.items);
     if (!main_exited) {
         while (waitpid(pid, &child_status, 0) < 0 && errno == EINTR) {}
     }
@@ -1644,6 +1760,7 @@ int main(int argc, char **argv) {
 
     int cmd_idx = -1;
     bool probe_only = false;
+    bool has_drop_gid = false;
     const char *backend_pref = "auto";
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--") == 0) {
@@ -1674,7 +1791,12 @@ int main(int argc, char **argv) {
             G.has_drop_id = true;
         } else if (strcmp(argv[i], "--drop-gid") == 0 && i + 1 < argc) {
             G.drop_gid = (gid_t)strtoul(argv[++i], NULL, 10);
+            has_drop_gid = true;
         }
+    }
+    if (G.has_drop_id && !has_drop_gid) {
+        struct passwd *pw = getpwuid(G.drop_uid);
+        if (pw) G.drop_gid = pw->pw_gid;
     }
 
     if (probe_only) return run_probe(backend_pref);
@@ -1801,6 +1923,9 @@ int main(int argc, char **argv) {
 
     int child_status = 0;
     bool child_exited = false;
+    bool sent_term = false;
+    bool sent_kill = false;
+    int64_t exit_time_ms = 0;
     struct pollfd pfds[2] = {
         { .fd = notif_fd, .events = POLLIN, .revents = 0 },
         { .fd = sig_fd, .events = POLLIN, .revents = 0 },
@@ -1811,11 +1936,38 @@ int main(int argc, char **argv) {
             pid_t w = waitpid(pid, &child_status, WNOHANG);
             if (w == pid) {
                 child_exited = true;
-                break;
+                exit_time_ms = monotonic_ms();
             }
         }
-        int nfds = sig_fd >= 0 ? 2 : 1;
-        int pr = poll(pfds, (nfds_t)nfds, sig_fd >= 0 ? -1 : 25);
+        int nfds = (!child_exited && sig_fd >= 0) ? 2 : 1;
+        int poll_timeout = (!child_exited && sig_fd >= 0) ? -1 : 25;
+        if (child_exited) {
+            int64_t drain_ms = g_got_signal ? 0 : 250;
+            int64_t term_grace_ms = g_got_signal ? 200 : 500;
+            int64_t kill_grace_ms = 250;
+            int64_t total_ms = drain_ms + term_grace_ms + kill_grace_ms;
+            int64_t elapsed = monotonic_ms() - exit_time_ms;
+
+            if (!sent_term && elapsed >= drain_ms) {
+                sent_term = true;
+                kill(-pid, SIGTERM);
+            }
+            if (!sent_kill && elapsed >= drain_ms + term_grace_ms) {
+                sent_kill = true;
+                kill(-pid, SIGKILL);
+            }
+            if (elapsed >= total_ms) {
+                break;
+            }
+            int64_t next_deadline = !sent_term
+                ? drain_ms
+                : (!sent_kill ? drain_ms + term_grace_ms : total_ms);
+            poll_timeout = (int)(next_deadline - elapsed);
+            if (poll_timeout < 1) poll_timeout = 1;
+        }
+        pfds[0].revents = 0;
+        pfds[1].revents = 0;
+        int pr = poll(pfds, (nfds_t)nfds, poll_timeout);
         if (pr < 0) {
             if (errno == EINTR) continue;
             break;
@@ -1828,17 +1980,20 @@ int main(int argc, char **argv) {
                 resp->id = req->id;
                 resp->flags = SECCOMP_USER_NOTIF_FLAG_CONTINUE;
                 ioctl(notif_fd, SECCOMP_IOCTL_NOTIF_SEND, resp);
+                if (child_exited && (sent_term || sent_kill) && req->pid > 0) {
+                    kill((pid_t)req->pid, sent_kill ? SIGKILL : SIGTERM);
+                }
             } else if (errno != EINTR && errno != ENOENT) {
                 break;
             }
         }
-        if (sig_fd >= 0 && (pfds[1].revents & POLLIN)) {
+        if (!child_exited && sig_fd >= 0 && (pfds[1].revents & POLLIN)) {
             struct signalfd_siginfo si;
             while (read(sig_fd, &si, sizeof(si)) > 0) {}
             pid_t w = waitpid(pid, &child_status, WNOHANG);
             if (w == pid) {
                 child_exited = true;
-                break;
+                exit_time_ms = monotonic_ms();
             }
         }
         if (pfds[0].revents & (POLLHUP | POLLERR | POLLNVAL)) {

@@ -9,6 +9,7 @@ import {
   ensureSeccompHelperBinary,
   execWithSeccompCow,
   finalizeSeccompReport,
+  formatSeccompEngineStatus,
   parseIgnorePaths,
   parseMaxFileBytes,
   parseSeccompEnabled,
@@ -53,6 +54,15 @@ test("seccomp config parsers honor env > settings > defaults and expand ~ paths"
   assert.equal(defaults.includes("/proc"), true);
   assert.equal(defaults.includes("/mnt/nas"), true);
   assert.equal(defaults.includes(join(homedir(), ".cache")), true);
+
+  assert.equal(
+    formatSeccompEngineStatus({ supported: true, mode: "privileged", backend: "unotify", reason: "ok" }),
+    "seccomp-cow (unotify/privileged)",
+  );
+  assert.match(
+    formatSeccompEngineStatus({ supported: true, mode: "unprivileged", backend: "trace", reason: "ok" }),
+    /seccomp-cow \(trace\/unprivileged; no_new_privs: inner sudo\/setuid disabled/,
+  );
 });
 
 test("ensureSeccompHelperBinary compiles native/pi-rb-cow.c cleanly and caches by content hash", () => {
@@ -207,19 +217,90 @@ test("execWithSeccompCow captures cross-directory writes, dir rename, symlinks, 
 
   // Privileged sudo check (when host supports passwordless sudo)
   if (probe.mode === "privileged") {
+    const privBlobs = join(base, "priv-blobs");
+    const rootExisting = join(outside, "root-existing.txt");
+    writeFileSync(rootExisting, "existing-before-sudo\n");
     const rootOut = join(outside, "root-written.txt");
     const sudoRes = await execWithSeccompCow(
-      `sudo -n sh -c 'echo from-sudo > ${rootOut}'`,
+      `sudo -n sh -c 'echo mutated-by-sudo > ${rootExisting} && echo from-sudo > ${rootOut}'`,
       cwd,
-      { onData: () => {}, blobRoot: blobs },
+      { onData: () => {}, blobRoot: privBlobs },
     );
     assert.equal(sudoRes.exitCode, 0);
+    const existingChange = sudoRes.changes.find((c) => c.path === realpathSync(rootExisting));
+    assert.ok(existingChange, "expected existing file mutation to be recorded in privileged mode");
     assert.equal(sudoRes.changes.some((c) => c.path === realpathSync(rootOut)), true);
     const uid = process.getuid?.();
-    if (uid !== undefined && sudoRes.changes[0]?.after.kind === "file") {
-      const digest = sudoRes.changes[0].after.blob;
-      const bstat = lstatSync(join(blobs, digest.slice(0, 2), digest.slice(2)));
-      assert.equal(bstat.uid, uid, "blob created in privileged mode must be owned by real user");
+    const gid = process.getgid?.();
+    if (uid !== undefined && gid !== undefined && existingChange?.before.kind === "file") {
+      const digest = existingChange.before.blob;
+      const rootStat = lstatSync(privBlobs);
+      const shardStat = lstatSync(join(privBlobs, digest.slice(0, 2)));
+      const bstat = lstatSync(join(privBlobs, digest.slice(0, 2), digest.slice(2)));
+      assert.equal(rootStat.uid, uid, "blobRoot created in privileged mode must be owned by real user");
+      assert.equal(rootStat.gid, gid, "blobRoot created in privileged mode must match real gid");
+      assert.equal(shardStat.uid, uid, "shard_dir created in privileged mode must be owned by real user");
+      assert.equal(shardStat.gid, gid, "shard_dir created in privileged mode must match real gid");
+      assert.equal(bstat.uid, uid, "before blob created by root pi-rb-cow must be owned by real user");
+      assert.equal(bstat.gid, gid, "before blob created by root pi-rb-cow must match real gid");
     }
   }
+});
+
+test("execWithSeccompCow drains fast background grandchildren without ENOSYS and terminates lingering daemons", async () => {
+  if (process.platform !== "linux") return;
+  const probe = probeSeccompSupport();
+  if (!probe.supported) return;
+
+  const base = mkdtempSync(join(tmpdir(), "pi-rb-sec-bg-"));
+  cleanup.push(base);
+  const cwd = join(base, "cwd");
+  const blobs = join(base, "blobs");
+  mkdirSync(cwd, { recursive: true });
+
+  // 1. Short-lived background grandchild that writes slightly after main bash exits:
+  // must complete cleanly without ENOSYS/SIGKILL and be captured in COW report.
+  const bgFile = join(cwd, "bg-done.txt");
+  const bgErr = join(cwd, "bg-err.txt");
+  const fastRes = await execWithSeccompCow(
+    `(sleep 0.06; echo from-grandchild > ${JSON.stringify(bgFile)} 2> ${JSON.stringify(bgErr)}) >/dev/null 2>&1 &`,
+    cwd,
+    { onData: () => {}, blobRoot: blobs },
+  );
+  assert.equal(fastRes.exitCode, 0);
+  assert.equal(existsSync(bgFile), true, "fast background grandchild write must succeed without ENOSYS or premature SIGKILL");
+  assert.equal(readFileSync(bgFile, "utf8"), "from-grandchild\n");
+  assert.equal(readFileSync(bgErr, "utf8"), "");
+  assert.equal(
+    fastRes.changes.some((c) => c.path === realpathSync(bgFile)),
+    true,
+    "fast background grandchild write must be captured in COW report",
+  );
+  for (let i = fastRes.changes.length - 1; i >= 0; i -= 1) {
+    restoreFileState(fastRes.changes[i]!.path, fastRes.changes[i]!.before, blobs);
+  }
+  assert.equal(existsSync(bgFile), false);
+
+  // 2. Long-lived background grandchild must be terminated cleanly after bounded drain/grace
+  // instead of hanging or staying alive with broken ENOSYS seccomp filter.
+  const pidFile = join(cwd, "daemon.pid");
+  const startedAt = Date.now();
+  const slowRes = await execWithSeccompCow(
+    `sleep 30 >/dev/null 2>&1 & echo $! > ${JSON.stringify(pidFile)}`,
+    cwd,
+    { onData: () => {}, blobRoot: blobs },
+  );
+  const elapsedMs = Date.now() - startedAt;
+  assert.equal(slowRes.exitCode, 0);
+  assert.ok(elapsedMs < 4000, `expected bounded teardown (<4s), took ${elapsedMs}ms`);
+  const daemonPid = Number(readFileSync(pidFile, "utf8").trim());
+  assert.ok(Number.isInteger(daemonPid) && daemonPid > 0, `expected valid daemon pid, got ${daemonPid}`);
+  let stillAlive = false;
+  try {
+    process.kill(daemonPid, 0);
+    stillAlive = true;
+  } catch {
+    stillAlive = false;
+  }
+  assert.equal(stillAlive, false, `lingering background grandchild pid ${daemonPid} must be terminated on supervisor exit`);
 });

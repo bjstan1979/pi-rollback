@@ -299,6 +299,15 @@ function parseProbeBackend(stdout: string | null | undefined): SeccompBackend | 
   return (m[1] as SeccompBackend | undefined) ?? "unotify";
 }
 
+export function formatSeccompEngineStatus(probe: SeccompProbeResult | undefined): string {
+  const backend = probe?.backend ?? "auto";
+  const mode = probe?.mode ?? "auto";
+  if (mode === "unprivileged") {
+    return `seccomp-cow (${backend}/unprivileged; no_new_privs: inner sudo/setuid disabled without outer passwordless sudo)`;
+  }
+  return `seccomp-cow (${backend}/${mode})`;
+}
+
 let cachedProbe: SeccompProbeResult | undefined;
 
 export function probeSeccompSupport(force = false, cacheDir?: string): SeccompProbeResult {

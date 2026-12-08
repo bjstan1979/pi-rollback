@@ -146,7 +146,7 @@ function mockPi(): ExtensionAPI {
   return { exec } as ExtensionAPI;
 }
 
-function harness(cwd: string, options: { sandboxed?: boolean; deepTracking?: boolean; guardDestructive?: boolean; seccompBash?: boolean; overlayBash?: boolean; maxFileBytes?: number; ignorePaths?: string[]; maxOverlayFiles?: number; maxOverlayBytes?: number; workspaceRoots?: string[]; sendUserMessageError?: Error; pruneSettings?: Record<string, unknown>; selectChoice?: string | undefined; selectResolver?: (choices: string[]) => string | undefined; confirmValue?: boolean; inputValue?: string | undefined; noUI?: boolean; execImpl?: typeof exec } = {}) {
+function harness(cwd: string, options: { sandboxed?: boolean; deepTracking?: boolean; guardDestructive?: boolean; seccompBash?: boolean; seccompExecutor?: any; overlayBash?: boolean; maxFileBytes?: number; ignorePaths?: string[]; maxOverlayFiles?: number; maxOverlayBytes?: number; workspaceRoots?: string[]; sendUserMessageError?: Error; pruneSettings?: Record<string, unknown>; selectChoice?: string | undefined; selectResolver?: (choices: string[]) => string | undefined; confirmValue?: boolean; inputValue?: string | undefined; noUI?: boolean; execImpl?: typeof exec } = {}) {
   cleanup.push(sessionStore("session-test"));
   const handlers: Record<string, (event: any, ctx: any) => Promise<any>> = {};
   const commands: Record<string, (args: string, ctx: any) => Promise<void>> = {};
@@ -257,6 +257,7 @@ function harness(cwd: string, options: { sandboxed?: boolean; deepTracking?: boo
       pruneSettingsPath: join(pruneRoot, "settings.json"),
       workspaceRoots: options.workspaceRoots,
       seccompBash: options.seccompBash ?? false,
+      seccompExecutor: options.seccompExecutor,
       maxFileBytes: options.maxFileBytes,
       ignorePaths: options.ignorePaths,
       overlayBash: options.overlayBash,
@@ -2513,4 +2514,41 @@ test("rollback removes newly created empty directories cleanly and preserves non
     assert.equal(existsSync(join(cwd, "ovl-empty", "a", "b")), true);
     assert.equal(readFileSync(join(cwd, "ovl-files", "x", "f.txt"), "utf8"), "ok\n");
   }
+});
+
+test("seccompOps.exec catch fallback captures pre-snapshots and notifies user before running local bash", async () => {
+  if (process.platform !== "linux") return;
+  const cwd = mkdtempSync(join(tmpdir(), "pi-rb-sec-fallback-"));
+  cleanup.push(cwd);
+  const target = join(cwd, "precious.txt");
+  writeFileSync(target, "keep-me\n");
+
+  const run = harness(cwd, {
+    seccompBash: true,
+    overlayBash: false,
+    seccompExecutor: async () => {
+      throw new Error("simulated seccomp helper failure");
+    },
+  });
+  if (!run.toolDefs.bash) return; // host lacks seccomp support
+
+  await run.handlers.agent_start!({}, run.ctx);
+  await run.handlers.turn_start!({ turnIndex: 0 }, run.ctx);
+  await run.commands.checkpoint!("before-rm", run.ctx);
+  await run.handlers.tool_call!({ toolName: "bash", input: { command: "rm -f precious.txt" } }, run.ctx);
+  await run.toolDefs.bash.execute("call-sec-fallback", { command: "rm -f precious.txt" }, undefined, undefined, run.ctx);
+  await run.handlers.turn_end!({ turnIndex: 0 }, run.ctx);
+
+  // Local bash ran and deleted the file
+  assert.equal(existsSync(target), false);
+  // User must have been notified of the fallback
+  assert.equal(
+    run.notifications.some((n) => /seccomp-cow.*fell back to local bash/i.test(n)),
+    true,
+    `expected fallback notification, got: ${JSON.stringify(run.notifications)}`,
+  );
+  // Fallback snapshot must allow full rollback of the deleted file
+  await run.commands.rollback!("before-rm", run.ctx);
+  assert.equal(existsSync(target), true, "deleted file must be restored from fallback snapshot");
+  assert.equal(readFileSync(target, "utf8"), "keep-me\n");
 });

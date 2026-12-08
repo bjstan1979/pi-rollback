@@ -60,12 +60,13 @@ export default function probe(pi: any) {
 		blobRoot: process.env.PI_ROLLBACK_TEST_BLOBS,
 		pruneSettingsPath: process.env.PI_ROLLBACK_TEST_SETTINGS,
 		pruneEnv: { PI_ROLLBACK_PRUNE: "0" },
+		seccompBash: process.env.PI_ROLLBACK_TEST_SECCOMP === "1",
 		overlayBash: process.env.PI_ROLLBACK_TEST_OVERLAY === "1",
 	});
 }
 `;
 
-async function loadRollback(t, { deepTracking = false, overlayBash = false, work: customWork } = {}) {
+async function loadRollback(t, { deepTracking = false, seccompBash = false, overlayBash = false, work: customWork } = {}) {
 	const work = customWork ?? await mkdtemp(join(tmpdir(), "pi-rb-work-"));
 	const layout = await mkdtemp(join(tmpdir(), "pi-rb-layout-"));
 	const blobs = await mkdtemp(join(tmpdir(), "pi-rb-blobs-"));
@@ -78,6 +79,7 @@ async function loadRollback(t, { deepTracking = false, overlayBash = false, work
 		blobs: process.env.PI_ROLLBACK_TEST_BLOBS,
 		settings: process.env.PI_ROLLBACK_TEST_SETTINGS,
 		deep: process.env.PI_ROLLBACK_DEEP_TRACKING,
+		seccomp: process.env.PI_ROLLBACK_TEST_SECCOMP,
 		overlay: process.env.PI_ROLLBACK_TEST_OVERLAY,
 	};
 	process.env.PI_CODING_AGENT_DIR = agentDir;
@@ -85,6 +87,7 @@ async function loadRollback(t, { deepTracking = false, overlayBash = false, work
 	process.env.PI_ROLLBACK_TEST_BLOBS = blobs;
 	process.env.PI_ROLLBACK_TEST_SETTINGS = join(agentDir, "settings.json");
 	process.env.PI_ROLLBACK_DEEP_TRACKING = deepTracking ? "1" : "0";
+	process.env.PI_ROLLBACK_TEST_SECCOMP = seccompBash ? "1" : "0";
 	process.env.PI_ROLLBACK_TEST_OVERLAY = overlayBash ? "1" : "0";
 	t.after(async () => {
 		for (const [key, value] of [
@@ -93,6 +96,7 @@ async function loadRollback(t, { deepTracking = false, overlayBash = false, work
 			["PI_ROLLBACK_TEST_BLOBS", previous.blobs],
 			["PI_ROLLBACK_TEST_SETTINGS", previous.settings],
 			["PI_ROLLBACK_DEEP_TRACKING", previous.deep],
+			["PI_ROLLBACK_TEST_SECCOMP", previous.seccomp],
 			["PI_ROLLBACK_TEST_OVERLAY", previous.overlay],
 		]) {
 			if (value === undefined) delete process.env[key];
@@ -636,7 +640,7 @@ test("OverlayFS bash tool captures opaque mutations in unwhitelisted $HOME subtr
 	const prevBashEnv = process.env.BASH_ENV;
 	delete process.env.BASH_ENV;
 	t.after(() => { if (prevBashEnv !== undefined) process.env.BASH_ENV = prevBashEnv; });
-	const h = await loadRollback(t, { deepTracking: false, overlayBash: true, work: messy });
+	const h = await loadRollback(t, { deepTracking: false, seccompBash: false, overlayBash: true, work: messy });
 	if (!h.extension.tools.has("bash")) {
 		t.skip("unprivileged OverlayFS not supported on this host");
 		return;
@@ -784,8 +788,8 @@ test("batch mutations, empty directory cleanup, and disabled gap records work th
 	assert.equal(existsSync(join(h.work, "pkg")), false);
 });
 
-test("seccomp-unotify unified bash engine captures cross-directory opaque script writes and rolls back byte-for-byte", async (t) => {
-	const h = await loadRollback(t, { deepTracking: false, overlayBash: true });
+test("seccomp-cow unified bash engine captures cross-directory opaque script writes and rolls back byte-for-byte", async (t) => {
+	const h = await loadRollback(t, { deepTracking: false, seccompBash: true, overlayBash: false });
 	await h.runCommand("rollback", "status");
 	const statusText = h.notifications.at(-1)?.message ?? "";
 	if (!statusText.includes("seccomp-cow")) {

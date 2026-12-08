@@ -51,6 +51,7 @@ import {
 } from "./overlay.js";
 import {
   execWithSeccompCow,
+  formatSeccompEngineStatus,
   parseIgnorePaths,
   parseMaxFileBytes,
   parseSeccompEnabled,
@@ -404,6 +405,7 @@ export interface RollbackExtensionOptions {
   pruneEnv?: NodeJS.ProcessEnv;
   workspaceRoots?: string[];
   seccompBash?: boolean;
+  seccompExecutor?: typeof execWithSeccompCow;
   maxFileBytes?: number;
   ignorePaths?: string[];
   overlayBash?: boolean;
@@ -1462,7 +1464,7 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
           syncRollbackUiStatus(ctx);
           const count = checkpoints(ctx).length;
           const engineDesc = seccompActive
-            ? `seccomp-cow (${seccompProbe?.backend ?? "auto"}/${seccompProbe?.mode ?? "auto"})`
+            ? formatSeccompEngineStatus(seccompProbe)
             : overlayActive
               ? `overlay (${overlayProbe?.backend ?? "auto"})`
               : "journal-only";
@@ -1632,12 +1634,46 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
           return createBashDef(effectiveCwd).execute(toolCallId, params, signal, onUpdate, ctx);
         }
         const localOps = createLocalBashOps();
+        const prepareSeccompFallbackSnapshots = async (command: string, execCwd: string): Promise<{ roots: number; files: number }> => {
+          const execRoot = resolve(execCwd);
+          let rootsCaptured = 0;
+          let filesCaptured = 0;
+          try {
+            if (guardDestructive && command && isDestructiveCommand(command)) {
+              if (!unsafeSnapshotRoot(execRoot, workspaceRoots) && !pendingRoots.has(execRoot)) {
+                const storeBase = sessionStore(ctx.sessionManager.getSessionId(), normalLayoutRoot);
+                pendingRoots.set(execRoot, { root: execRoot, before: await capture(pi, execRoot, storeBase, extraStores), storeBase });
+                rootsCaptured += 1;
+              }
+            }
+            if (deepTracking) {
+              const roots = new Set<string>();
+              addRoot(roots, execCwd, workspaceRoots);
+              for (const hint of bashPathHints(command, execCwd)) {
+                const r = await projectRoot(pi, canonicalMutationPath(hint, execCwd));
+                addRoot(roots, r, workspaceRoots);
+              }
+              for (const root of roots) {
+                if (pendingRoots.has(root)) continue;
+                const storeBase = sessionStore(ctx.sessionManager.getSessionId(), normalLayoutRoot);
+                pendingRoots.set(root, { root, before: await capture(pi, root, storeBase, extraStores), storeBase });
+                rootsCaptured += 1;
+              }
+            }
+            const coveredRoots = new Set(pendingRoots.keys());
+            filesCaptured += captureBashFileHints(command, execCwd, undefined, coveredRoots);
+          } catch (fallbackErr) {
+            notify(ctx, `Rollback fallback pre-snapshot warning: ${String(fallbackErr)}`);
+          }
+          return { roots: rootsCaptured, files: filesCaptured };
+        };
         const seccompOps: BashOperations = {
           exec: async (command, execCwd, execOpts) => {
             flushPendingFiles(ctx, "tool");
             let res;
             try {
-              res = await execWithSeccompCow(command, execCwd, {
+              const runSeccomp = options.seccompExecutor ?? execWithSeccompCow;
+              res = await runSeccomp(command, execCwd, {
                 onData: execOpts.onData,
                 signal: execOpts.signal,
                 timeout: execOpts.timeout,
@@ -1651,7 +1687,13 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
                 mode: seccompProbe?.mode,
                 backend: seccompProbe?.backend,
               });
-            } catch {
+            } catch (error) {
+              const fallback = await prepareSeccompFallbackSnapshots(command, execCwd);
+              const summaryParts: string[] = [];
+              if (fallback.roots > 0) summaryParts.push(`${fallback.roots} root snapshot${fallback.roots === 1 ? "" : "s"}`);
+              if (fallback.files > 0) summaryParts.push(`${fallback.files} file hint${fallback.files === 1 ? "" : "s"}`);
+              const summary = summaryParts.length > 0 ? `captured ${summaryParts.join(" and ")}` : "no static fallback targets captured";
+              notify(ctx, `Rollback seccomp-cow execution failed (${String(error)}); fell back to local bash (${summary}).`);
               return localOps.exec(command, execCwd, execOpts);
             }
             if (res.aborted || res.timedOut) {
