@@ -49,6 +49,10 @@
 #include <dirent.h>
 #include <time.h>
 #include <unistd.h>
+#include <dlfcn.h>
+#ifndef FICLONE
+#define FICLONE _IOW(0x94, 9, int)
+#endif
 
 #if defined(__x86_64__)
 #define PI_AUDIT_ARCH AUDIT_ARCH_X86_64
@@ -198,6 +202,89 @@ typedef enum {
     STATE_SYMLINK = 2
 } FileStateKind;
 
+
+/* Optional hardware-accelerated SHA-256 via libcrypto (SHA-NI / AVX2) with zero-dep fallback */
+typedef void *(*evp_ctx_new_fn)(void);
+typedef void (*evp_ctx_free_fn)(void *);
+typedef const void *(*evp_sha256_fn)(void);
+typedef int (*evp_init_fn)(void *, const void *, void *);
+typedef int (*evp_update_fn)(void *, const void *, size_t);
+typedef int (*evp_final_fn)(void *, unsigned char *, unsigned int *);
+
+static struct {
+    bool initialized;
+    bool available;
+    evp_ctx_new_fn ctx_new;
+    evp_ctx_free_fn ctx_free;
+    evp_sha256_fn sha256_md;
+    evp_init_fn init_ex;
+    evp_update_fn update;
+    evp_final_fn final_ex;
+    const void *md;
+    void *reusable_ctx;
+    bool ficlone_unsupported;
+} G_EVP;
+
+static void init_fast_sha256(void) {
+    if (G_EVP.initialized) return;
+    G_EVP.initialized = true;
+    void *h = dlopen("libcrypto.so.3", RTLD_LAZY | RTLD_LOCAL);
+    if (!h) h = dlopen("libcrypto.so.1.1", RTLD_LAZY | RTLD_LOCAL);
+    if (!h) return;
+    G_EVP.ctx_new = (evp_ctx_new_fn)dlsym(h, "EVP_MD_CTX_new");
+    G_EVP.ctx_free = (evp_ctx_free_fn)dlsym(h, "EVP_MD_CTX_free");
+    G_EVP.sha256_md = (evp_sha256_fn)dlsym(h, "EVP_sha256");
+    G_EVP.init_ex = (evp_init_fn)dlsym(h, "EVP_DigestInit_ex");
+    G_EVP.update = (evp_update_fn)dlsym(h, "EVP_DigestUpdate");
+    G_EVP.final_ex = (evp_final_fn)dlsym(h, "EVP_DigestFinal_ex");
+    if (G_EVP.ctx_new && G_EVP.ctx_free && G_EVP.sha256_md && G_EVP.init_ex && G_EVP.update && G_EVP.final_ex) {
+        G_EVP.md = G_EVP.sha256_md();
+        if (G_EVP.md) {
+            G_EVP.reusable_ctx = G_EVP.ctx_new();
+            if (G_EVP.reusable_ctx) G_EVP.available = true;
+        }
+    }
+}
+
+typedef struct {
+    void *evp;
+    sha256_ctx fallback;
+} fast_sha256_ctx;
+
+static void fast_sha256_init(fast_sha256_ctx *ctx) {
+    ctx->evp = NULL;
+    if (G_EVP.available && G_EVP.reusable_ctx && G_EVP.init_ex(G_EVP.reusable_ctx, G_EVP.md, NULL) == 1) {
+        ctx->evp = G_EVP.reusable_ctx;
+        return;
+    }
+    sha256_init(&ctx->fallback);
+}
+
+static void fast_sha256_update(fast_sha256_ctx *ctx, const uint8_t *data, size_t len) {
+    if (ctx->evp) {
+        G_EVP.update(ctx->evp, data, len);
+    } else {
+        sha256_update(&ctx->fallback, data, len);
+    }
+}
+
+static void fast_sha256_final_hex(fast_sha256_ctx *ctx, char out_hex[65]) {
+    if (ctx->evp) {
+        unsigned char digest[32];
+        unsigned int dlen = 0;
+        G_EVP.final_ex(ctx->evp, digest, &dlen);
+        ctx->evp = NULL;
+        static const char hex[] = "0123456789abcdef";
+        for (int i = 0; i < 32; ++i) {
+            out_hex[i * 2] = hex[digest[i] >> 4];
+            out_hex[i * 2 + 1] = hex[digest[i] & 0x0f];
+        }
+        out_hex[64] = '\0';
+    } else {
+        sha256_final_hex(&ctx->fallback, out_hex);
+    }
+}
+
 typedef struct {
     char *path;
     FileStateKind kind;
@@ -257,6 +344,18 @@ static bool strset_has(const StrSet *set, const char *s) {
     return false;
 }
 
+
+static void strset_clear(StrSet *set) {
+    if (!set->keys) return;
+    for (size_t i = 0; i < set->cap; ++i) {
+        if (set->keys[i]) {
+            free(set->keys[i]);
+            set->keys[i] = NULL;
+        }
+    }
+    set->len = 0;
+}
+
 static bool strset_add(StrSet *set, const char *s) {
     if ((set->len + 1) * 10 >= set->cap * 7) strset_grow(set);
     size_t idx = (size_t)(fnv1a(s) & (set->cap - 1));
@@ -288,6 +387,7 @@ static struct {
     size_t ignore_cap;
 
     StrSet seen_paths;
+    StrSet seen_abs_raw;
     StrSet created_dir_set;
     StrSet gap_dedup;
 
@@ -484,9 +584,17 @@ static bool store_file_blob(const char *src_path, uint64_t expected_size, char o
         return false;
     }
 
-    sha256_ctx ctx;
-    sha256_init(&ctx);
-    uint8_t buf[65536];
+    static uint8_t buf[262144];
+    bool cloned = false;
+    if (!G_EVP.ficlone_unsupported && expected_size >= 65536) {
+        if (ioctl(out_fd, FICLONE, in_fd) == 0) {
+            cloned = true;
+        } else if (errno == EOPNOTSUPP || errno == EINVAL || errno == ENOTTY) {
+            G_EVP.ficlone_unsupported = true;
+        }
+    }
+    fast_sha256_ctx ctx;
+    fast_sha256_init(&ctx);
     uint64_t total = 0;
     bool ok = true;
     for (;;) {
@@ -502,18 +610,20 @@ static bool store_file_blob(const char *src_path, uint64_t expected_size, char o
             ok = false;
             break;
         }
-        sha256_update(&ctx, buf, (size_t)n);
-        size_t written = 0;
-        while (written < (size_t)n) {
-            ssize_t w = write(out_fd, buf + written, (size_t)n - written);
-            if (w < 0) {
-                if (errno == EINTR) continue;
-                ok = false;
-                break;
+        fast_sha256_update(&ctx, buf, (size_t)n);
+        if (!cloned) {
+            size_t written = 0;
+            while (written < (size_t)n) {
+                ssize_t w = write(out_fd, buf + written, (size_t)n - written);
+                if (w < 0) {
+                    if (errno == EINTR) continue;
+                    ok = false;
+                    break;
+                }
+                written += (size_t)w;
             }
-            written += (size_t)w;
+            if (!ok) break;
         }
-        if (!ok) break;
     }
     close(in_fd);
     if (G.has_drop_id && geteuid() == 0) {
@@ -527,7 +637,7 @@ static bool store_file_blob(const char *src_path, uint64_t expected_size, char o
     }
     (void)expected_size;
 
-    sha256_final_hex(&ctx, out_hex);
+    fast_sha256_final_hex(&ctx, out_hex);
     char shard_dir[PATH_MAX];
     char dest_path[PATH_MAX];
     snprintf(shard_dir, sizeof(shard_dir), "%s/%.2s", G.blob_root, out_hex);
@@ -595,7 +705,10 @@ static void snapshot_path_before(const char *path) {
     if (G.bulk_bypass) return;
     if (!path || path[0] != '/') return;
     if (is_ignored_path(path)) return;
-    if (strset_has(&G.seen_paths, path)) return;
+    if (strset_has(&G.seen_paths, path)) {
+        if (G.seen_abs_raw.len < 4096) strset_add(&G.seen_abs_raw, path);
+        return;
+    }
 
     char mount_hint[PATH_MAX];
     if (check_network_mount(path, mount_hint, sizeof(mount_hint))) {
@@ -862,6 +975,10 @@ static bool resolve_tracee_path(
     if (!read_tracee_string(notif_fd, id, pid, path_ptr, raw, sizeof(raw))) return false;
     if (raw[0] == '\0') return false;
 
+    if (raw[0] == '/' && follow_final && strset_has(&G.seen_abs_raw, raw)) {
+        return false;
+    }
+
     char combined[PATH_MAX];
     if (raw[0] == '/') {
         snprintf(combined, sizeof(combined), "%s", raw);
@@ -928,6 +1045,7 @@ static void handle_syscall(int notif_fd, uint64_t id, pid_t pid, int nr, const u
 #endif
 #ifdef __NR_unlink
         case __NR_unlink: {
+            if (G.seen_abs_raw.len > 0) strset_clear(&G.seen_abs_raw);
             if (resolve_tracee_path(notif_fd, id, pid, AT_FDCWD, a[0], false, path, sizeof(path))) {
                 snapshot_path_before(path);
             }
@@ -935,6 +1053,7 @@ static void handle_syscall(int notif_fd, uint64_t id, pid_t pid, int nr, const u
         }
 #endif
         case __NR_unlinkat: {
+            if (G.seen_abs_raw.len > 0) strset_clear(&G.seen_abs_raw);
             if ((a[2] & AT_REMOVEDIR) != 0) return; /* rmdir on empty dir */
             if (resolve_tracee_path(notif_fd, id, pid, (int)a[0], a[1], false, path, sizeof(path))) {
                 snapshot_path_before(path);
@@ -1039,6 +1158,7 @@ static void handle_syscall(int notif_fd, uint64_t id, pid_t pid, int nr, const u
         case __NR_symlink:
 #endif
         case __NR_symlinkat: {
+            if (G.seen_abs_raw.len > 0) strset_clear(&G.seen_abs_raw);
             int dirfd = AT_FDCWD;
             uint64_t ptr = a[1];
             if (nr == __NR_symlinkat) { dirfd = (int)a[1]; ptr = a[2]; }
@@ -1318,14 +1438,53 @@ static bool write_report(void) {
         fputs("{\"path\":", fp);
         write_json_str(fp, r->path);
         if (r->kind == STATE_MISSING) {
-            fputs(",\"before\":{\"kind\":\"missing\"}}", fp);
+            fputs(",\"before\":{\"kind\":\"missing\"}", fp);
         } else if (r->kind == STATE_SYMLINK) {
             fputs(",\"before\":{\"kind\":\"symlink\",\"target\":", fp);
             write_json_str(fp, r->symlink_target ? r->symlink_target : "");
-            fputs("}}", fp);
+            fputs("}", fp);
         } else {
-            fprintf(fp, ",\"before\":{\"kind\":\"file\",\"blob\":\"%s\",\"mode\":%u}}", r->blob, r->mode);
+            fprintf(fp, ",\"before\":{\"kind\":\"file\",\"blob\":\"%s\",\"mode\":%u}", r->blob, r->mode);
         }
+        if (!g_got_signal) {
+            struct stat ast;
+            if (lstat(r->path, &ast) != 0) {
+                fputs(",\"after\":{\"kind\":\"missing\"}", fp);
+            } else if (S_ISLNK(ast.st_mode)) {
+                char atgt[PATH_MAX];
+                ssize_t an = readlink(r->path, atgt, sizeof(atgt) - 1);
+                if (an >= 0) {
+                    atgt[an] = '\0';
+                    fputs(",\"after\":{\"kind\":\"symlink\",\"target\":", fp);
+                    write_json_str(fp, atgt);
+                    fputs("}", fp);
+                } else {
+                    fputs(",\"afterSkipped\":true", fp);
+                }
+            } else if (S_ISREG(ast.st_mode)) {
+                uint64_t afsz = (uint64_t)ast.st_size;
+                if (G.max_file_bytes > 0 && afsz > G.max_file_bytes) {
+                    const char *abase = strrchr(r->path, '/');
+                    abase = abase ? abase + 1 : r->path;
+                    char aszbuf[64];
+                    format_size_limit(G.max_file_bytes, aszbuf, sizeof(aszbuf));
+                    char adetail[PATH_MAX + 64];
+                    snprintf(adetail, sizeof(adetail), "large file >%s (%s)", aszbuf, abase);
+                    record_gap("large-file", adetail);
+                    fputs(",\"afterSkipped\":true", fp);
+                } else {
+                    char adigest[65];
+                    if (store_file_blob(r->path, afsz, adigest)) {
+                        fprintf(fp, ",\"after\":{\"kind\":\"file\",\"blob\":\"%s\",\"mode\":%u}", adigest, (unsigned int)(ast.st_mode & 0777));
+                    } else {
+                        fputs(",\"afterSkipped\":true", fp);
+                    }
+                }
+            } else {
+                fputs(",\"afterSkipped\":true", fp);
+            }
+        }
+        fputc('}', fp);
     }
     fputs("],\"createdDirs\":[", fp);
     for (size_t i = 0; i < G.created_dir_count; ++i) {
@@ -1849,7 +2008,9 @@ int main(int argc, char **argv) {
     add_ignore(G.report_path);
     if (G.env_file) add_ignore(G.env_file);
 
+    init_fast_sha256();
     strset_init(&G.seen_paths, 256);
+    strset_init(&G.seen_abs_raw, 256);
     strset_init(&G.created_dir_set, 64);
     strset_init(&G.gap_dedup, 32);
 

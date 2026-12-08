@@ -240,12 +240,13 @@ function preflightFileMutations(
   blobRoot?: string,
 ): void {
   const priorRoots: string[] = [];
+  const verifiedBlobs = new Set<string>();
   const checkFile = (path: string, state: FileState): void => {
     if (sandboxed && !isWithin(cwd, path)) throw new Error(`Sandbox rollback refused external path: ${path}`);
     if (priorRoots.some((root) => isWithin(root, path))) {
-      verifyBlobIntegrity(state, blobRoot);
+      verifyBlobIntegrity(state, blobRoot, verifiedBlobs);
     } else {
-      verifyRestoreFileState(path, state, blobRoot);
+      verifyRestoreFileState(path, state, blobRoot, verifiedBlobs);
     }
   };
   for (const mutation of selected) {
@@ -275,7 +276,7 @@ async function applyMutation(
   blobRoot: string | undefined,
   extraStores: readonly string[],
   applied: AppliedState[],
-  ioOptions: { fsync?: boolean } = {},
+  ioOptions: { fsync?: boolean; preverified?: boolean; knownDirs?: Set<string> } = {},
 ): Promise<{ files: number }> {
   if (mutation.kind === "file") {
     if (sandboxed && !isWithin(cwd, mutation.path)) throw new Error(`Sandbox rollback refused external path: ${mutation.path}`);
@@ -1175,7 +1176,7 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
         };
       } else {
         preflightFileMutations(selected, "before", sandboxed, ctx.cwd, options.blobRoot);
-        const restoreIo = { fsync: countMutationFiles(selected) <= 32 };
+        const restoreIo = { fsync: false, preverified: true, knownDirs: new Set<string>() };
         try {
           for (const mutation of selected) {
             const outcome = await applyMutation(pi, mutation, "before", sandboxed, ctx.cwd, options.blobRoot, extraStores, applied, restoreIo);
