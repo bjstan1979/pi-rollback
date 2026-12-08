@@ -146,7 +146,7 @@ function mockPi(): ExtensionAPI {
   return { exec } as ExtensionAPI;
 }
 
-function harness(cwd: string, options: { sandboxed?: boolean; deepTracking?: boolean; guardDestructive?: boolean; overlayBash?: boolean; maxOverlayFiles?: number; maxOverlayBytes?: number; workspaceRoots?: string[]; sendUserMessageError?: Error; pruneSettings?: Record<string, unknown>; selectChoice?: string | undefined; selectResolver?: (choices: string[]) => string | undefined; confirmValue?: boolean; inputValue?: string | undefined; noUI?: boolean; execImpl?: typeof exec } = {}) {
+function harness(cwd: string, options: { sandboxed?: boolean; deepTracking?: boolean; guardDestructive?: boolean; seccompBash?: boolean; overlayBash?: boolean; maxFileBytes?: number; ignorePaths?: string[]; maxOverlayFiles?: number; maxOverlayBytes?: number; workspaceRoots?: string[]; sendUserMessageError?: Error; pruneSettings?: Record<string, unknown>; selectChoice?: string | undefined; selectResolver?: (choices: string[]) => string | undefined; confirmValue?: boolean; inputValue?: string | undefined; noUI?: boolean; execImpl?: typeof exec } = {}) {
   cleanup.push(sessionStore("session-test"));
   const handlers: Record<string, (event: any, ctx: any) => Promise<any>> = {};
   const commands: Record<string, (args: string, ctx: any) => Promise<void>> = {};
@@ -256,6 +256,9 @@ function harness(cwd: string, options: { sandboxed?: boolean; deepTracking?: boo
       blobRoot: testLayout("blobs"),
       pruneSettingsPath: join(pruneRoot, "settings.json"),
       workspaceRoots: options.workspaceRoots,
+      seccompBash: options.seccompBash ?? false,
+      maxFileBytes: options.maxFileBytes,
+      ignorePaths: options.ignorePaths,
       overlayBash: options.overlayBash,
       maxOverlayFiles: options.maxOverlayFiles,
       maxOverlayBytes: options.maxOverlayBytes,

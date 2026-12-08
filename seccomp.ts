@@ -52,6 +52,7 @@ const SAFE_SUDO_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:
 const ASYNC_YIELD_BATCH = 32;
 
 export type SeccompMode = "privileged" | "unprivileged";
+export type SeccompBackend = "unotify" | "trace";
 
 export type SeccompProbeReason =
   | "ok"
@@ -64,6 +65,7 @@ export type SeccompProbeReason =
 export interface SeccompProbeResult {
   supported: boolean;
   mode?: SeccompMode;
+  backend?: SeccompBackend;
   binaryPath?: string;
   reason: SeccompProbeReason;
   detail?: string;
@@ -87,6 +89,7 @@ export interface SeccompExecOptions {
   ignorePaths?: readonly string[];
   binaryPath?: string;
   mode?: SeccompMode;
+  backend?: SeccompBackend;
 }
 
 export interface SeccompExecResult {
@@ -290,6 +293,12 @@ export function ensureSeccompHelperBinary(
   return { ok: true, binaryPath: dest };
 }
 
+function parseProbeBackend(stdout: string | null | undefined): SeccompBackend | undefined {
+  const m = /PI_RB_COW_OK(?:\s+(unotify|trace))?/.exec(stdout ?? "");
+  if (!m) return undefined;
+  return (m[1] as SeccompBackend | undefined) ?? "unotify";
+}
+
 let cachedProbe: SeccompProbeResult | undefined;
 
 export function probeSeccompSupport(force = false, cacheDir?: string): SeccompProbeResult {
@@ -304,8 +313,9 @@ export function probeSeccompSupport(force = false, cacheDir?: string): SeccompPr
   const uid = process.getuid?.();
   if (uid === 0) {
     const p = spawnSync(built.binaryPath, ["--probe"], { encoding: "utf8", timeout: 5_000 });
-    if (p.status === 0 && (p.stdout ?? "").includes("PI_RB_COW_OK")) {
-      const res: SeccompProbeResult = { supported: true, mode: "privileged", binaryPath: built.binaryPath, reason: "ok" };
+    const backend = p.status === 0 ? parseProbeBackend(p.stdout) : undefined;
+    if (backend) {
+      const res: SeccompProbeResult = { supported: true, mode: "privileged", backend, binaryPath: built.binaryPath, reason: "ok" };
       if (!cacheDir) cachedProbe = res;
       return res;
     }
@@ -316,14 +326,16 @@ export function probeSeccompSupport(force = false, cacheDir?: string): SeccompPr
       env: safeSudoEnv(),
       timeout: 5_000,
     });
-    if (priv.status === 0 && (priv.stdout ?? "").includes("PI_RB_COW_OK")) {
-      const res: SeccompProbeResult = { supported: true, mode: "privileged", binaryPath: built.binaryPath, reason: "ok" };
+    const privBackend = priv.status === 0 ? parseProbeBackend(priv.stdout) : undefined;
+    if (privBackend) {
+      const res: SeccompProbeResult = { supported: true, mode: "privileged", backend: privBackend, binaryPath: built.binaryPath, reason: "ok" };
       if (!cacheDir) cachedProbe = res;
       return res;
     }
     const unpriv = spawnSync(built.binaryPath, ["--probe"], { encoding: "utf8", timeout: 5_000 });
-    if (unpriv.status === 0 && (unpriv.stdout ?? "").includes("PI_RB_COW_OK")) {
-      const res: SeccompProbeResult = { supported: true, mode: "unprivileged", binaryPath: built.binaryPath, reason: "ok" };
+    const unprivBackend = unpriv.status === 0 ? parseProbeBackend(unpriv.stdout) : undefined;
+    if (unprivBackend) {
+      const res: SeccompProbeResult = { supported: true, mode: "unprivileged", backend: unprivBackend, binaryPath: built.binaryPath, reason: "ok" };
       if (!cacheDir) cachedProbe = res;
       return res;
     }
@@ -479,7 +491,7 @@ export async function execWithSeccompCow(
   options: SeccompExecOptions,
 ): Promise<SeccompExecResult> {
   const probe = options.binaryPath && options.mode
-    ? { supported: true, binaryPath: options.binaryPath, mode: options.mode, reason: "ok" as const }
+    ? { supported: true, binaryPath: options.binaryPath, mode: options.mode, backend: options.backend, reason: "ok" as const }
     : probeSeccompSupport();
   if (!probe.supported || !probe.binaryPath || !probe.mode) {
     throw new Error(`seccomp-unotify unavailable: ${probe.reason}${probe.detail ? ` (${probe.detail})` : ""}`);
@@ -500,6 +512,7 @@ export async function execWithSeccompCow(
   delete mergedEnv.BASH_ENV;
 
   const cowArgs: string[] = [
+    "--backend", probe.backend ?? "auto",
     "--blob-root", blobRoot,
     "--report", reportPath,
     "--max-file-bytes", String(maxFileBytes),

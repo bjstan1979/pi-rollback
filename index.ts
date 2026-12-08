@@ -1462,7 +1462,7 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
           syncRollbackUiStatus(ctx);
           const count = checkpoints(ctx).length;
           const engineDesc = seccompActive
-            ? `seccomp-cow (${seccompProbe?.mode ?? "auto"})`
+            ? `seccomp-cow (${seccompProbe?.backend ?? "auto"}/${seccompProbe?.mode ?? "auto"})`
             : overlayActive
               ? `overlay (${overlayProbe?.backend ?? "auto"})`
               : "journal-only";
@@ -1649,6 +1649,7 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
                 ignorePaths,
                 binaryPath: seccompProbe?.binaryPath,
                 mode: seccompProbe?.mode,
+                backend: seccompProbe?.backend,
               });
             } catch {
               return localOps.exec(command, execCwd, execOpts);

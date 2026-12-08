@@ -16,6 +16,7 @@
  */
 
 #define _GNU_SOURCE
+#include <elf.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <grp.h>
@@ -35,6 +36,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/prctl.h>
+#include <sys/ptrace.h>
 #include <sys/signalfd.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -42,6 +44,7 @@
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/uio.h>
+#include <sys/user.h>
 #include <sys/wait.h>
 #include <dirent.h>
 #include <time.h>
@@ -680,6 +683,7 @@ static void snapshot_dir_tree_before(const char *dir_path, int depth) {
 /* -------------------- Tracee Memory & Path Resolution -------------------- */
 
 static bool notif_still_valid(int notif_fd, uint64_t id) {
+    if (notif_fd < 0) return true; /* ptrace-stopped tracee cannot exit or reuse TID */
     return ioctl(notif_fd, SECCOMP_IOCTL_NOTIF_ID_VALID, &id) == 0;
 }
 
@@ -855,13 +859,9 @@ static bool resolve_tracee_path(
 
 /* -------------------- Syscall Notification Dispatcher -------------------- */
 
-static void handle_notif(int notif_fd, const struct seccomp_notif *req) {
+static void handle_syscall(int notif_fd, uint64_t id, pid_t pid, int nr, const uint64_t a[6]) {
     if (G.bulk_bypass) return;
 
-    int nr = req->data.nr;
-    pid_t pid = (pid_t)req->pid;
-    uint64_t id = req->id;
-    const __u64 *a = req->data.args;
     char path[PATH_MAX];
     char path2[PATH_MAX];
 
@@ -1096,7 +1096,13 @@ static void handle_notif(int notif_fd, const struct seccomp_notif *req) {
 
 /* -------------------- Seccomp BPF Filter Construction -------------------- */
 
-static int install_seccomp_listener(void) {
+static void handle_notif(int notif_fd, const struct seccomp_notif *req) {
+    uint64_t args[6];
+    for (int i = 0; i < 6; ++i) args[i] = (uint64_t)req->data.args[i];
+    handle_syscall(notif_fd, req->id, (pid_t)req->pid, req->data.nr, args);
+}
+
+static int install_seccomp_filter(uint32_t trap_action, unsigned int flags) {
     struct sock_filter filter[128];
     size_t n = 0;
 
@@ -1122,14 +1128,14 @@ static int install_seccomp_listener(void) {
     EMIT(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_openat, 0, 4));
     EMIT(BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (uint32_t)offsetof(struct seccomp_data, args[2])));
     EMIT(BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, WRITE_MASK, 0, 1));
-    EMIT(BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_USER_NOTIF));
+    EMIT(BPF_STMT(BPF_RET | BPF_K, trap_action));
     EMIT(BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
 
 #ifdef __NR_open
     EMIT(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_open, 0, 4));
     EMIT(BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (uint32_t)offsetof(struct seccomp_data, args[1])));
     EMIT(BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, WRITE_MASK, 0, 1));
-    EMIT(BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_USER_NOTIF));
+    EMIT(BPF_STMT(BPF_RET | BPF_K, trap_action));
     EMIT(BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
 #endif
 
@@ -1189,7 +1195,7 @@ static int install_seccomp_listener(void) {
 
     size_t allow_idx = n;
     EMIT(BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
-    EMIT(BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_USER_NOTIF));
+    EMIT(BPF_STMT(BPF_RET | BPF_K, trap_action));
 
     /* Patch arch jump to allow_idx */
     filter[j_arch].jf = (uint8_t)(allow_idx - (j_arch + 1));
@@ -1200,7 +1206,15 @@ static int install_seccomp_listener(void) {
         .len = (unsigned short)n,
         .filter = filter,
     };
-    return (int)syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_NEW_LISTENER, &prog);
+    return (int)syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, flags, &prog);
+}
+
+static int install_seccomp_listener(void) {
+    return install_seccomp_filter(SECCOMP_RET_USER_NOTIF, SECCOMP_FILTER_FLAG_NEW_LISTENER);
+}
+
+static int install_seccomp_trace(void) {
+    return install_seccomp_filter(SECCOMP_RET_TRACE | 0x42, 0);
 }
 
 /* -------------------- FD Passing over Unix Socket -------------------- */
@@ -1330,14 +1344,13 @@ static bool write_report(void) {
     return true;
 }
 
-/* -------------------- Main Entry -------------------- */
+/* -------------------- Probes & Trace Backend (SECCOMP_RET_TRACE) -------------------- */
 
-static int run_probe(void) {
-    /* Quick self-test that kernel supports SECCOMP_FILTER_FLAG_NEW_LISTENER */
+static bool probe_unotify(void) {
     int sv[2];
-    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) != 0) return 2;
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) != 0) return false;
     pid_t pid = fork();
-    if (pid < 0) { close(sv[0]); close(sv[1]); return 3; }
+    if (pid < 0) { close(sv[0]); close(sv[1]); return false; }
     if (pid == 0) {
         close(sv[0]);
         if (geteuid() != 0) {
@@ -1363,9 +1376,217 @@ static int run_probe(void) {
     int status = 0;
     waitpid(pid, &status, 0);
     if (nfd >= 0) close(nfd);
-    if (nfd < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) return 4;
-    puts("PI_RB_COW_OK");
-    return 0;
+    return nfd >= 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+static bool probe_trace(void) {
+    pid_t pid = fork();
+    if (pid < 0) return false;
+    if (pid == 0) {
+        if (ptrace(PTRACE_TRACEME, 0, 0, 0) != 0) _exit(10);
+        raise(SIGSTOP);
+        if (geteuid() != 0 && prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) _exit(11);
+        if (install_seccomp_trace() != 0) _exit(12);
+        int fd = openat(AT_FDCWD, "/dev/null", O_WRONLY);
+        if (fd >= 0) close(fd);
+        _exit(0);
+    }
+    int status = 0;
+    if (waitpid(pid, &status, 0) != pid || !WIFSTOPPED(status)) {
+        kill(pid, SIGKILL);
+        waitpid(pid, NULL, 0);
+        return false;
+    }
+    if (ptrace(PTRACE_SETOPTIONS, pid, 0, PTRACE_O_TRACESECCOMP | PTRACE_O_EXITKILL) != 0) {
+        kill(pid, SIGKILL);
+        waitpid(pid, NULL, 0);
+        return false;
+    }
+    ptrace(PTRACE_CONT, pid, 0, 0);
+    int stops = 0;
+    while (waitpid(pid, &status, 0) > 0) {
+        if (WIFEXITED(status)) return WEXITSTATUS(status) == 0 && stops > 0;
+        if (WIFSIGNALED(status)) return false;
+        if (WIFSTOPPED(status)) {
+            int sig = WSTOPSIG(status);
+            if (sig == SIGTRAP && (((unsigned int)status >> 16) == PTRACE_EVENT_SECCOMP)) {
+                stops += 1;
+                ptrace(PTRACE_CONT, pid, 0, 0);
+            } else {
+                ptrace(PTRACE_CONT, pid, 0, sig == SIGTRAP ? 0 : sig);
+            }
+        }
+    }
+    return false;
+}
+
+static int run_probe(const char *backend_pref) {
+    if (strcmp(backend_pref, "trace") != 0 && probe_unotify()) {
+        puts("PI_RB_COW_OK unotify");
+        return 0;
+    }
+    if (strcmp(backend_pref, "unotify") != 0 && probe_trace()) {
+        puts("PI_RB_COW_OK trace");
+        return 0;
+    }
+    return 4;
+}
+
+static bool extract_ptrace_syscall(pid_t tid, int *out_nr, uint64_t out_args[6]) {
+#if defined(__x86_64__)
+    struct user_regs_struct regs;
+    struct iovec iov = { .iov_base = &regs, .iov_len = sizeof(regs) };
+    if (ptrace(PTRACE_GETREGSET, tid, (void *)NT_PRSTATUS, &iov) != 0) return false;
+    *out_nr = (int)regs.orig_rax;
+    out_args[0] = (uint64_t)regs.rdi;
+    out_args[1] = (uint64_t)regs.rsi;
+    out_args[2] = (uint64_t)regs.rdx;
+    out_args[3] = (uint64_t)regs.r10;
+    out_args[4] = (uint64_t)regs.r8;
+    out_args[5] = (uint64_t)regs.r9;
+    return true;
+#elif defined(__aarch64__)
+    struct user_pt_regs regs;
+    struct iovec iov = { .iov_base = &regs, .iov_len = sizeof(regs) };
+    if (ptrace(PTRACE_GETREGSET, tid, (void *)NT_PRSTATUS, &iov) != 0) return false;
+    *out_nr = (int)regs.regs[8];
+    for (int i = 0; i < 6; ++i) out_args[i] = (uint64_t)regs.regs[i];
+    return true;
+#else
+    (void)tid; (void)out_nr; (void)out_args;
+    return false;
+#endif
+}
+
+static void drop_child_privileges(void) {
+    if (G.has_drop_id && geteuid() == 0) {
+        struct passwd *pw = getpwuid(G.drop_uid);
+        if (pw) {
+            if (initgroups(pw->pw_name, G.drop_gid) != 0) _exit(125);
+        } else {
+            if (setgroups(0, NULL) != 0) _exit(125);
+        }
+        if (setgid(G.drop_gid) != 0) _exit(125);
+        if (setuid(G.drop_uid) != 0) _exit(125);
+        if (getuid() != G.drop_uid || geteuid() != G.drop_uid) _exit(125);
+    }
+}
+
+static bool apply_env_file(const char *env_path);
+
+static int run_trace_backend(int cmd_idx, char **argv) {
+    pid_t pid = fork();
+    if (pid < 0) {
+        perror("fork");
+        return 125;
+    }
+    if (pid == 0) {
+        setpgid(0, 0);
+        if (G.env_file) {
+            if (!apply_env_file(G.env_file)) _exit(125);
+        } else {
+            unsetenv("BASH_ENV");
+        }
+        if (G.work_cwd) {
+            if (chdir(G.work_cwd) != 0) _exit(125);
+        }
+        if (ptrace(PTRACE_TRACEME, 0, 0, 0) != 0) _exit(125);
+        raise(SIGSTOP);
+        if (geteuid() != 0) {
+            if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) _exit(125);
+        }
+        if (install_seccomp_trace() != 0) {
+            perror("seccomp(RET_TRACE)");
+            _exit(125);
+        }
+        drop_child_privileges();
+        execvp(argv[cmd_idx], &argv[cmd_idx]);
+        perror("execvp");
+        _exit(errno == ENOENT ? 127 : 126);
+    }
+
+    g_child_pid = pid;
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = forward_signal_handler;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGHUP, &sa, NULL);
+
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    if (!WIFSTOPPED(status)) {
+        write_report();
+        return 125;
+    }
+
+    unsigned long opts = PTRACE_O_TRACESECCOMP | PTRACE_O_TRACEFORK | PTRACE_O_TRACEVFORK | PTRACE_O_TRACECLONE | PTRACE_O_TRACEEXEC | PTRACE_O_EXITKILL;
+    if (ptrace(PTRACE_SETOPTIONS, pid, 0, opts) != 0) {
+        perror("PTRACE_SETOPTIONS");
+        kill(pid, SIGKILL);
+        waitpid(pid, NULL, 0);
+        return 125;
+    }
+
+    StrSet seen_tids;
+    strset_init(&seen_tids, 64);
+    char tid_key[32];
+    snprintf(tid_key, sizeof(tid_key), "%d", (int)pid);
+    strset_add(&seen_tids, tid_key);
+
+    ptrace(PTRACE_CONT, pid, 0, 0);
+
+    int child_status = 0;
+    bool main_exited = false;
+    for (;;) {
+        pid_t tid = waitpid(-1, &status, __WALL);
+        if (tid < 0) {
+            if (errno == EINTR) continue;
+            break; /* ECHILD */
+        }
+        if (WIFEXITED(status) || WIFSIGNALED(status)) {
+            if (tid == pid) {
+                child_status = status;
+                main_exited = true;
+                break;
+            }
+            continue;
+        }
+        if (!WIFSTOPPED(status)) continue;
+
+        int sig = WSTOPSIG(status);
+        unsigned int event = (unsigned int)status >> 16;
+
+        if (sig == SIGTRAP && event == PTRACE_EVENT_SECCOMP) {
+            int nr = -1;
+            uint64_t args[6] = {0, 0, 0, 0, 0, 0};
+            if (extract_ptrace_syscall(tid, &nr, args)) {
+                handle_syscall(-1, 0, tid, nr, args);
+            }
+            ptrace(PTRACE_CONT, tid, 0, 0);
+        } else if (sig == SIGTRAP && (event == PTRACE_EVENT_FORK || event == PTRACE_EVENT_VFORK || event == PTRACE_EVENT_CLONE || event == PTRACE_EVENT_EXEC)) {
+            ptrace(PTRACE_CONT, tid, 0, 0);
+        } else if (sig == SIGSTOP) {
+            snprintf(tid_key, sizeof(tid_key), "%d", (int)tid);
+            if (strset_add(&seen_tids, tid_key)) {
+                /* Initial kernel-generated SIGSTOP for a newly forked/cloned tracee */
+                ptrace(PTRACE_CONT, tid, 0, 0);
+            } else {
+                ptrace(PTRACE_CONT, tid, 0, SIGSTOP);
+            }
+        } else {
+            ptrace(PTRACE_CONT, tid, 0, sig);
+        }
+    }
+
+    if (!main_exited) {
+        while (waitpid(pid, &child_status, 0) < 0 && errno == EINTR) {}
+    }
+    write_report();
+    if (WIFEXITED(child_status)) return WEXITSTATUS(child_status);
+    if (WIFSIGNALED(child_status)) return 128 + WTERMSIG(child_status);
+    return 1;
 }
 
 /* Load NUL-delimited KEY=VALUE pairs from env_file into process environment. */
@@ -1423,12 +1644,15 @@ int main(int argc, char **argv) {
 
     int cmd_idx = -1;
     bool probe_only = false;
+    const char *backend_pref = "auto";
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--") == 0) {
             cmd_idx = i + 1;
             break;
         } else if (strcmp(argv[i], "--probe") == 0) {
             probe_only = true;
+        } else if (strcmp(argv[i], "--backend") == 0 && i + 1 < argc) {
+            backend_pref = argv[++i];
         } else if (strcmp(argv[i], "--blob-root") == 0 && i + 1 < argc) {
             G.blob_root = argv[++i];
         } else if (strcmp(argv[i], "--report") == 0 && i + 1 < argc) {
@@ -1453,7 +1677,7 @@ int main(int argc, char **argv) {
         }
     }
 
-    if (probe_only) return run_probe();
+    if (probe_only) return run_probe(backend_pref);
 
     if (!G.blob_root || !G.report_path || cmd_idx < 0 || cmd_idx >= argc) {
         fprintf(stderr, "Usage: pi-rb-cow --blob-root <dir> --report <file> [options] -- <cmd> [args...]\n");
@@ -1468,6 +1692,16 @@ int main(int argc, char **argv) {
     strset_init(&G.seen_paths, 256);
     strset_init(&G.created_dir_set, 64);
     strset_init(&G.gap_dedup, 32);
+
+    bool use_trace = false;
+    if (strcmp(backend_pref, "trace") == 0) {
+        use_trace = true;
+    } else if (strcmp(backend_pref, "auto") == 0) {
+        use_trace = !probe_unotify();
+    }
+    if (use_trace) {
+        return run_trace_backend(cmd_idx, argv);
+    }
 
     /* Block SIGCHLD before fork so signalfd wakes poll() immediately when child exits */
     sigset_t chld_mask;
@@ -1517,18 +1751,7 @@ int main(int argc, char **argv) {
         if (read(sv[1], &ack, 1) != 1 || ack != 'K') _exit(125);
         close(sv[1]);
 
-        if (G.has_drop_id && geteuid() == 0) {
-            struct passwd *pw = getpwuid(G.drop_uid);
-            if (pw) {
-                if (initgroups(pw->pw_name, G.drop_gid) != 0) _exit(125);
-            } else {
-                if (setgroups(0, NULL) != 0) _exit(125);
-            }
-            if (setgid(G.drop_gid) != 0) _exit(125);
-            if (setuid(G.drop_uid) != 0) _exit(125);
-            if (getuid() != G.drop_uid || geteuid() != G.drop_uid) _exit(125);
-        }
-
+        drop_child_privileges();
         execvp(argv[cmd_idx], &argv[cmd_idx]);
         perror("execvp");
         _exit(errno == ENOENT ? 127 : 126);
