@@ -1498,6 +1498,25 @@ static int64_t monotonic_ms(void) {
     return (int64_t)ts.tv_sec * 1000 + (int64_t)(ts.tv_nsec / 1000000);
 }
 
+/* Reap any remaining adopted children/grandchildren with a short bounded wait.
+ * In Linux do_exit(), seccomp filter release (notif_fd POLLHUP) happens slightly
+ * before exit_notify() marks the task EXIT_ZOMBIE, so a single WNOHANG pass can
+ * miss the transition and leak a zombie to container PID 1. */
+static void reap_adopted_children_bounded(int64_t max_ms) {
+    int64_t deadline = monotonic_ms() + max_ms;
+    for (;;) {
+        pid_t w = waitpid(-1, NULL, __WALL | WNOHANG);
+        if (w > 0) continue;
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            break; /* ECHILD: all children and adopted grandchildren reaped */
+        }
+        if (monotonic_ms() >= deadline) break;
+        struct timespec ts = { .tv_sec = 0, .tv_nsec = 2000000L }; /* 2ms */
+        nanosleep(&ts, NULL);
+    }
+}
+
 typedef struct {
     pid_t *items;
     size_t count;
@@ -1717,6 +1736,7 @@ static int run_trace_backend(int cmd_idx, char **argv) {
     if (!main_exited) {
         while (waitpid(pid, &child_status, 0) < 0 && errno == EINTR) {}
     }
+    reap_adopted_children_bounded(100);
     write_report();
     if (WIFEXITED(child_status)) return WEXITSTATUS(child_status);
     if (WIFSIGNALED(child_status)) return 128 + WTERMSIG(child_status);
@@ -2036,7 +2056,7 @@ int main(int argc, char **argv) {
     if (!child_exited) {
         while (waitpid(pid, &child_status, 0) < 0 && errno == EINTR) {}
     }
-    while (waitpid(-1, NULL, WNOHANG) > 0) {}
+    reap_adopted_children_bounded(100);
     close(notif_fd);
     free(req);
     free(resp);

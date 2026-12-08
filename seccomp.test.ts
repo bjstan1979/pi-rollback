@@ -339,5 +339,30 @@ test("execWithSeccompCow drains fast background grandchildren without ENOSYS and
       restoreFileState(unprivRes.changes[i]!.path, unprivRes.changes[i]!.before, blobs);
     }
     assert.equal(existsSync(unprivBgFile), false);
+
+    // Also verify unprivileged lingering daemon is terminated AND fully reaped (no zombie left for PID 1)
+    const unprivPidFile = join(cwd, "unpriv-daemon.pid");
+    const unprivSlowRes = await execWithSeccompCow(
+      `sleep 30 >/dev/null 2>&1 & echo $! > ${JSON.stringify(unprivPidFile)}`,
+      cwd,
+      {
+        onData: () => {},
+        blobRoot: blobs,
+        binaryPath: probe.binaryPath,
+        mode: "unprivileged",
+        backend: probe.backend,
+      },
+    );
+    assert.equal(unprivSlowRes.exitCode, 0);
+    const unprivDaemonPid = Number(readFileSync(unprivPidFile, "utf8").trim());
+    assert.ok(Number.isInteger(unprivDaemonPid) && unprivDaemonPid > 0);
+    let unprivStillAlive = false;
+    try {
+      process.kill(unprivDaemonPid, 0);
+      unprivStillAlive = true;
+    } catch {
+      unprivStillAlive = false;
+    }
+    assert.equal(unprivStillAlive, false, `unprivileged lingering daemon pid ${unprivDaemonPid} must be terminated and reaped`);
   }
 });
