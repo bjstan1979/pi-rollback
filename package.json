@@ -28,6 +28,8 @@
     "journal.ts",
     "prune.ts",
     "overlay.ts",
+    "seccomp.ts",
+    "native/pi-rb-cow.c",
     "README.md",
     "LICENSE"
   ],
@@ -37,7 +39,7 @@
     ]
   },
   "scripts": {
-    "test": "bun test ./index.test.ts ./prune.test.ts ./overlay.test.ts",
+    "test": "bun test ./index.test.ts ./prune.test.ts ./overlay.test.ts ./seccomp.test.ts",
     "typecheck": "tsc -p tsconfig.json",
     "test:runtime": "node --test runtime.test.mjs"
   },

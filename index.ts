@@ -50,6 +50,13 @@ import {
   type OverlayBackendPreference,
 } from "./overlay.js";
 import {
+  execWithSeccompCow,
+  parseIgnorePaths,
+  parseMaxFileBytes,
+  parseSeccompEnabled,
+  probeSeccompSupport,
+} from "./seccomp.js";
+import {
   CHECKPOINT_TYPE,
   CONTEXT_MESSAGE_TYPE,
   GAP_TYPE,
@@ -396,6 +403,9 @@ export interface RollbackExtensionOptions {
   pruneSettingsPath?: string;
   pruneEnv?: NodeJS.ProcessEnv;
   workspaceRoots?: string[];
+  seccompBash?: boolean;
+  maxFileBytes?: number;
+  ignorePaths?: string[];
   overlayBash?: boolean;
   overlayBackend?: OverlayBackendPreference;
   maxOverlayFiles?: number;
@@ -413,6 +423,20 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
   const workspaceRoots = options.workspaceRoots
     ? parseWorkspaceRoots(options.workspaceRoots)
     : readWorkspaceRoots(settingsPath, options.pruneEnv?.PI_ROLLBACK_WORKSPACE_ROOTS !== undefined ? options.pruneEnv : process.env);
+  const seccompEnabled = options.seccompBash !== undefined
+    ? options.seccompBash
+    : (options.overlayBash === false
+      ? false
+      : parseSeccompEnabled(settingsPath, options.pruneEnv?.PI_ROLLBACK_SECCOMP_BASH !== undefined ? options.pruneEnv : process.env));
+  const maxFileBytes = options.maxFileBytes
+    ?? parseMaxFileBytes(settingsPath, options.pruneEnv ?? process.env);
+  const ignorePaths = options.ignorePaths
+    ?? parseIgnorePaths(settingsPath, options.pruneEnv ?? process.env);
+  const seccompProbe = !sandboxed && seccompEnabled
+    ? probeSeccompSupport(false)
+    : undefined;
+  const seccompActive = Boolean(seccompProbe?.supported);
+
   const overlayEnabled = options.overlayBash !== undefined
     ? options.overlayBash
     : parseOverlayEnabled(settingsPath, options.pruneEnv?.PI_ROLLBACK_OVERLAY_BASH !== undefined ? options.pruneEnv : process.env);
@@ -424,7 +448,7 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
     maxFiles: options.maxOverlayFiles ?? parsedOverlayLimits.maxFiles,
     maxBytes: options.maxOverlayBytes ?? parsedOverlayLimits.maxBytes,
   };
-  const overlayProbe = !sandboxed && overlayEnabled
+  const overlayProbe = !sandboxed && !seccompActive && overlayEnabled
     ? probeOverlaySupport(false, overlayBackendPref)
     : undefined;
   const overlayActive = Boolean(overlayProbe?.supported);
@@ -632,7 +656,7 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
     }]);
   };
 
-  const recordGap = (ctx: CheckpointContext, reason: "disabled" | "bulk-cap", detail: string): void => {
+  const recordGap = (ctx: CheckpointContext, reason: RollbackGapRecord["reason"], detail: string): void => {
     pi.appendEntry(GAP_TYPE, {
       version: 1,
       seq: currentSeq(ctx),
@@ -874,7 +898,8 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
       flushPendingFiles(ctx, "tool");
       const input = event.input && typeof event.input === "object" ? event.input as Record<string, unknown> : {};
       const command = typeof input.command === "string" ? input.command : "";
-      const overlayHandlesCwd = event.toolName === "bash" && overlayActive && canUseOverlayForCwd(ctx.cwd);
+      const seccompHandlesBash = event.toolName === "bash" && seccompActive;
+      const overlayHandlesCwd = !seccompHandlesBash && event.toolName === "bash" && overlayActive && canUseOverlayForCwd(ctx.cwd);
       const turnKey = `${agentRun}:${currentTurnIndex}`;
       const cwdRoot = resolve(ctx.cwd);
       const canonicalCwd = existsSync(ctx.cwd) ? canonicalMutationPath(ctx.cwd, ctx.cwd) : cwdRoot;
@@ -886,7 +911,10 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
             await flushPending(ctx);
             await saveCheckpoint(pi, ctx, `auto-before-destructive-${agentRun}-${currentTurnIndex}`, sandboxed, labeledEntries);
           }
-          if (unsafeSnapshotRoot(cwdRoot, workspaceRoots)) {
+          if (seccompHandlesBash) {
+            // seccomp-unotify intercepts all local filesystem mutations across the entire process tree;
+            // no eager git tree snapshot or static bash hint guessing is needed.
+          } else if (unsafeSnapshotRoot(cwdRoot, workspaceRoots)) {
             const blobTargets = captureBashFileHints(command, ctx.cwd);
             if (needsCheckpoint && !unsafeRootWarned) {
               unsafeRootWarned = true;
@@ -909,7 +937,7 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
         }
       }
 
-      if (!deepTracking) return;
+      if (seccompHandlesBash || !deepTracking) return;
       const roots = new Set<string>();
       if (!overlayHandlesCwd) addRoot(roots, ctx.cwd, workspaceRoots);
       for (const hint of bashPathHints(command, ctx.cwd)) {
@@ -1433,13 +1461,18 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
         if (control === "status") {
           syncRollbackUiStatus(ctx);
           const count = checkpoints(ctx).length;
-          const overlayDesc = overlayActive ? `active (${overlayProbe?.backend ?? "auto"})` : "inactive";
+          const engineDesc = seccompActive
+            ? `seccomp-cow (${seccompProbe?.mode ?? "auto"})`
+            : overlayActive
+              ? `overlay (${overlayProbe?.backend ?? "auto"})`
+              : "journal-only";
+          const fileCapDesc = maxFileBytes === 0 ? "unlimited" : `${Math.round(maxFileBytes / (1024 * 1024))} MiB`;
           const limitDesc = `${overlayLimits.maxFiles === 0 ? "unlimited" : overlayLimits.maxFiles} files / ${
             overlayLimits.maxBytes === 0 ? "unlimited" : `${Math.round(overlayLimits.maxBytes / (1024 * 1024))} MiB`
           }`;
           if (ctx.hasUI) {
             ctx.ui.notify(
-              `Rollback tracking: ${rollbackDisabled ? "DISABLED" : "ENABLED"} · overlay: ${overlayDesc} · bulk cap: ${limitDesc} · checkpoints: ${count}`,
+              `Rollback tracking: ${rollbackDisabled ? "DISABLED" : "ENABLED"} · engine: ${engineDesc} · file cap: ${fileCapDesc} · bulk cap: ${limitDesc} · checkpoints: ${count}`,
               "info",
             );
           }
@@ -1582,14 +1615,75 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
     },
   });
 
-  // Transactional OverlayFS bash wrapper (default on Linux when unprivileged OverlayFS is supported).
+  // Primary unified Linux bash engine: kernel-level seccomp-unotify Pre-Write COW (100% full-filesystem coverage).
+  // Automatically falls back to OverlayFS when seccomp-unotify is unavailable (e.g. nested seccomp EBUSY or kernel < 5.0).
   const createBashDef = (piCodingAgent as Record<string, unknown>).createBashToolDefinition as
     | typeof piCodingAgent.createBashToolDefinition
     | undefined;
   const createLocalBashOps = (piCodingAgent as Record<string, unknown>).createLocalBashOperations as
     | typeof piCodingAgent.createLocalBashOperations
     | undefined;
-  if (overlayActive && typeof createBashDef === "function" && typeof createLocalBashOps === "function") {
+  if (seccompActive && typeof createBashDef === "function" && typeof createLocalBashOps === "function") {
+    pi.registerTool({
+      ...createBashDef(process.cwd()),
+      async execute(toolCallId: string, params: any, signal: AbortSignal | undefined, onUpdate: any, ctx: any) {
+        const effectiveCwd = ctx.cwd || process.cwd();
+        if (rollbackDisabled) {
+          return createBashDef(effectiveCwd).execute(toolCallId, params, signal, onUpdate, ctx);
+        }
+        const localOps = createLocalBashOps();
+        const seccompOps: BashOperations = {
+          exec: async (command, execCwd, execOpts) => {
+            flushPendingFiles(ctx, "tool");
+            let res;
+            try {
+              res = await execWithSeccompCow(command, execCwd, {
+                onData: execOpts.onData,
+                signal: execOpts.signal,
+                timeout: execOpts.timeout,
+                env: execOpts.env,
+                blobRoot: options.blobRoot,
+                maxFileBytes,
+                maxFiles: overlayLimits.maxFiles,
+                maxBytes: overlayLimits.maxBytes,
+                ignorePaths,
+                binaryPath: seccompProbe?.binaryPath,
+                mode: seccompProbe?.mode,
+              });
+            } catch {
+              return localOps.exec(command, execCwd, execOpts);
+            }
+            if (res.aborted || res.timedOut) {
+              return { exitCode: res.exitCode };
+            }
+            for (const p of res.touchedPaths) pendingFiles.delete(p);
+            for (const gap of res.gaps) {
+              recordGap(ctx, gap.reason, gap.detail);
+            }
+            if (res.skippedBulk) {
+              const limitText = res.skippedBulk.reason === "files"
+                ? `>${res.skippedBulk.limit} files`
+                : `>${Math.round(res.skippedBulk.limit / (1024 * 1024))} MiB`;
+              notify(
+                ctx,
+                `Rollback skipped journaling bulk bash command (${limitText}): changes were applied to disk without blob backups. Use /rollback disable for intentional bulk cleanup, or adjust PI_ROLLBACK_MAX_OVERLAY_FILES / PI_ROLLBACK_MAX_OVERLAY_BYTES.`,
+              );
+            } else {
+              appendFileBatch(ctx, res.changes, res.createdDirs, "tool");
+              const nonBulkGaps = res.gaps.filter((g) => g.reason === "network-mount" || g.reason === "large-file");
+              if (nonBulkGaps.length && ctx.hasUI) {
+                const details = nonBulkGaps.slice(0, 3).map((g) => g.detail).join(", ");
+                const more = nonBulkGaps.length > 3 ? ` (+${nonBulkGaps.length - 3} more)` : "";
+                ctx.ui.notify(`Rollback skipped ${details}${more} (other files tracked normally)`, "info");
+              }
+            }
+            return { exitCode: res.exitCode };
+          },
+        };
+        return createBashDef(effectiveCwd, { operations: seccompOps }).execute(toolCallId, params, signal, onUpdate, ctx);
+      },
+    });
+  } else if (overlayActive && typeof createBashDef === "function" && typeof createLocalBashOps === "function") {
     pi.registerTool({
       ...createBashDef(process.cwd()),
       async execute(toolCallId: string, params: any, signal: AbortSignal | undefined, onUpdate: any, ctx: any) {

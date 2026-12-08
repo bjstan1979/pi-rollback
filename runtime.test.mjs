@@ -783,3 +783,42 @@ test("batch mutations, empty directory cleanup, and disabled gap records work th
 	assert.equal(existsSync(nestedB), false);
 	assert.equal(existsSync(join(h.work, "pkg")), false);
 });
+
+test("seccomp-unotify unified bash engine captures cross-directory opaque script writes and rolls back byte-for-byte", async (t) => {
+	const h = await loadRollback(t, { deepTracking: false, overlayBash: true });
+	await h.runCommand("rollback", "status");
+	const statusText = h.notifications.at(-1)?.message ?? "";
+	if (!statusText.includes("seccomp-cow")) {
+		t.skip(`seccomp-cow inactive in this host/sandbox (${statusText})`);
+		return;
+	}
+
+	const outsideDir = await mkdtemp(join(tmpdir(), "pi-rb-rt-sec-out-"));
+	t.after(async () => {
+		await rm(outsideDir, { recursive: true, force: true });
+	});
+	const outsideOrig = join(outsideDir, "secret.txt");
+	const outsideNew = join(outsideDir, "added.txt");
+	await writeFile(outsideOrig, "before-outside\n");
+	await writeFile(
+		join(h.work, "sneaky.py"),
+		`from pathlib import Path\nPath(${JSON.stringify(outsideOrig)}).write_text("after-outside\\n")\nPath(${JSON.stringify(outsideNew)}).write_text("brand-new\\n")\n`,
+	);
+
+	await h.emit("agent_start", {});
+	await h.emit("turn_start", { turnIndex: 0 });
+	await h.runCommand("checkpoint", "before-sneaky");
+	await h.runTool("bash", { command: "python3 sneaky.py" });
+	await h.emit("turn_end", { turnIndex: 0 });
+
+	assert.equal(await readFile(outsideOrig, "utf8"), "after-outside\n");
+	assert.equal(await readFile(outsideNew, "utf8"), "brand-new\n");
+
+	await h.runCommand("rollback", "before-sneaky");
+	assert.equal(await readFile(outsideOrig, "utf8"), "before-outside\n");
+	assert.equal(existsSync(outsideNew), false);
+
+	await h.runCommand("redo", "");
+	assert.equal(await readFile(outsideOrig, "utf8"), "after-outside\n");
+	assert.equal(await readFile(outsideNew, "utf8"), "brand-new\n");
+});

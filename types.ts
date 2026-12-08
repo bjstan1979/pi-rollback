@@ -131,7 +131,7 @@ export interface RollbackStateRecord {
 export interface RollbackGapRecord {
   version: 1;
   seq: number;
-  reason: "disabled" | "bulk-cap";
+  reason: "disabled" | "bulk-cap" | "network-mount" | "large-file";
   detail: string;
   createdAt: number;
 }

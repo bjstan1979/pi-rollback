@@ -76,7 +76,10 @@ export function rollbackGaps(ctx: BranchContext): Array<{ entryId: string; index
     const entry = entries[i]!;
     if (entry.type !== "custom" || entry.customType !== GAP_TYPE) continue;
     const data = entry.data as Partial<RollbackGapRecord> | undefined;
-    if (data?.version === 1 && (data.reason === "disabled" || data.reason === "bulk-cap")) {
+    if (
+      data?.version === 1
+      && (data.reason === "disabled" || data.reason === "bulk-cap" || data.reason === "network-mount" || data.reason === "large-file")
+    ) {
       gaps.push({ entryId: entry.id, index: i, data: data as RollbackGapRecord });
     }
   }
