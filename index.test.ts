@@ -2552,3 +2552,50 @@ test("seccompOps.exec catch fallback captures pre-snapshots and notifies user be
   assert.equal(existsSync(target), true, "deleted file must be restored from fallback snapshot");
   assert.equal(readFileSync(target, "utf8"), "keep-me\n");
 });
+
+test("rollback invalidates knownDirs when pruning empty createdDirs before restoring another file in same dir, and redo succeeds", async () => {
+  const cwd = mkdtempSync(join(tmpdir(), "pi-rb-knowndirs-"));
+  cleanup.push(cwd);
+  const sub = join(cwd, "sub");
+  const fileA = join(sub, "a.txt");
+  const fileB = join(sub, "b.txt");
+  mkdirSync(sub, { recursive: true });
+  writeFileSync(fileA, "orig-a\n");
+
+  const run = harness(cwd, { seccompBash: false, overlayBash: false });
+  await run.handlers.agent_start!({}, run.ctx);
+  await run.handlers.turn_start!({ turnIndex: 0 }, run.ctx);
+  await run.commands.checkpoint!("start", run.ctx);
+
+  // Step 1: delete fileA (leaves sub/ empty; will be restored LAST during rollback)
+  await run.handlers.tool_call!({ toolName: "write", input: { path: "sub/a.txt" } }, run.ctx);
+  rmSync(fileA);
+  await run.handlers.turn_end!({ turnIndex: 0 }, run.ctx);
+
+  // Step 2: remove sub/ and recreate it via a new mutation that records createdDirs: [sub] with fileB
+  await run.handlers.turn_start!({ turnIndex: 1 }, run.ctx);
+  rmSync(sub, { recursive: true, force: true });
+  await run.handlers.tool_call!({ toolName: "write", input: { path: "sub/b.txt" } }, run.ctx);
+  mkdirSync(sub, { recursive: true });
+  writeFileSync(fileB, "v1-b\n");
+  await run.handlers.turn_end!({ turnIndex: 1 }, run.ctx);
+
+  // Step 3: overwrite fileB (will be restored FIRST during rollback -> populates knownDirs with `sub`,
+  // then Step 2 rollback deletes fileB AND prunes `sub` via createdDirs,
+  // then Step 1 rollback restores fileA inside `sub` -> must recreate `sub` despite prior knownDirs hit!)
+  await run.handlers.turn_start!({ turnIndex: 2 }, run.ctx);
+  await run.handlers.tool_call!({ toolName: "write", input: { path: "sub/b.txt" } }, run.ctx);
+  writeFileSync(fileB, "v2-b\n");
+  await run.handlers.turn_end!({ turnIndex: 2 }, run.ctx);
+
+  await run.commands.rollback!("start", run.ctx);
+  assert.equal(existsSync(fileB), false);
+  assert.equal(existsSync(fileA), true);
+  assert.equal(readFileSync(fileA, "utf8"), "orig-a\n");
+
+  // Also verify /redo fast path restores final state cleanly
+  await run.commands.redo!("", run.ctx);
+  assert.equal(existsSync(fileA), false);
+  assert.equal(existsSync(fileB), true);
+  assert.equal(readFileSync(fileB, "utf8"), "v2-b\n");
+});

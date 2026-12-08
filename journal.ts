@@ -62,6 +62,8 @@ export interface AtomicWriteOptions {
   refuseSymlink?: boolean;
   /** Call fsyncSync before atomic rename. Defaults to true; bulk blob commits may set false to avoid per-file journal stalls. */
   fsync?: boolean;
+  /** Optional cache of directories already ensured to exist in this operation. */
+  knownDirs?: Set<string>;
 }
 
 export function writeAtomicFile(destPath: string, content: Buffer | string, options: AtomicWriteOptions = {}): void {
@@ -69,10 +71,17 @@ export function writeAtomicFile(destPath: string, content: Buffer | string, opti
   const doFsync = options.fsync !== false;
   const parentDir = dirname(destPath);
   const stagingDir = options.stagingDir ?? parentDir;
-  mkdirSync(parentDir, { recursive: true, mode: 0o700 });
-  if (stagingDir !== parentDir) mkdirSync(stagingDir, { recursive: true, mode: 0o700 });
+  if (!options.knownDirs?.has(parentDir)) {
+    mkdirSync(parentDir, { recursive: true, mode: 0o700 });
+    options.knownDirs?.add(parentDir);
+  }
+  if (stagingDir !== parentDir && !options.knownDirs?.has(stagingDir)) {
+    mkdirSync(stagingDir, { recursive: true, mode: 0o700 });
+    options.knownDirs?.add(stagingDir);
+  }
   const temporary = join(stagingDir, `${options.tempPrefix ?? `.${basename(destPath)}.pi-rollback-`}${process.pid}-${randomUUID()}`);
   const fd = openSync(temporary, "wx", mode);
+  let closed = false;
   try {
     writeFileSync(fd, content);
     try {
@@ -81,10 +90,8 @@ export function writeAtomicFile(destPath: string, content: Buffer | string, opti
       chmodSync(temporary, mode);
     }
     if (doFsync) fsyncSync(fd);
-  } finally {
     closeSync(fd);
-  }
-  try {
+    closed = true;
     if (options.refuseSymlink) {
       let existing: ReturnType<typeof lstatSync> | undefined;
       try {
@@ -97,10 +104,17 @@ export function writeAtomicFile(destPath: string, content: Buffer | string, opti
       }
     }
     renameSync(temporary, destPath);
-  } finally {
+    return;
+  } catch (err) {
+    if (!closed) {
+      try {
+        closeSync(fd);
+      } catch {}
+    }
     try {
       rmSync(temporary, { force: true });
     } catch {}
+    throw err;
   }
 }
 
@@ -314,17 +328,19 @@ export function sameFileState(a: FileState, b: FileState): boolean {
   return b.kind === "file" && a.blob === b.blob && a.mode === b.mode;
 }
 
-export function verifyBlobIntegrity(state: FileState, blobRoot = defaultBlobRoot()): void {
+export function verifyBlobIntegrity(state: FileState, blobRoot = defaultBlobRoot(), verifiedBlobs?: Set<string>): void {
   if (state.kind !== "file") return;
+  if (verifiedBlobs?.has(state.blob)) return;
   const content = readFileSync(blobPath(state.blob, blobRoot));
   if (createHash("sha256").update(content).digest("hex") !== state.blob) throw new Error(`Corrupt rollback blob: ${state.blob}`);
+  verifiedBlobs?.add(state.blob);
 }
 
 /**
  * Read-only preflight check before rollback/redo mutates disk: verify target
  * path is not a directory and that any required blob exists with valid SHA-256.
  */
-export function verifyRestoreFileState(path: string, state: FileState, blobRoot = defaultBlobRoot()): void {
+export function verifyRestoreFileState(path: string, state: FileState, blobRoot = defaultBlobRoot(), verifiedBlobs?: Set<string>): void {
   let existing: ReturnType<typeof lstatSync> | undefined;
   try {
     existing = lstatSync(path);
@@ -340,14 +356,14 @@ export function verifyRestoreFileState(path: string, state: FileState, blobRoot 
   if (existing?.isDirectory()) {
     throw new Error(`Refusing to replace directory with a restored file: ${path} (move the directory aside first)`);
   }
-  verifyBlobIntegrity(state, blobRoot);
+  verifyBlobIntegrity(state, blobRoot, verifiedBlobs);
 }
 
 export function restoreFileState(
   path: string,
   state: FileState,
   blobRoot = defaultBlobRoot(),
-  options: { fsync?: boolean } = {},
+  options: { fsync?: boolean; preverified?: boolean; knownDirs?: Set<string> } = {},
 ): void {
   let existing: ReturnType<typeof lstatSync> | undefined;
   try {
@@ -362,8 +378,12 @@ export function restoreFileState(
   }
   if (state.kind === "symlink") {
     if (existing?.isDirectory()) throw new Error(`Refusing to replace directory with a restored symlink: ${path}`);
-    mkdirSync(dirname(path), { recursive: true });
-    const temporary = join(dirname(path), `.${basename(path)}.pi-rollback-${process.pid}-${randomUUID()}`);
+    const parentDir = dirname(path);
+    if (!options.knownDirs?.has(parentDir)) {
+      mkdirSync(parentDir, { recursive: true });
+      options.knownDirs?.add(parentDir);
+    }
+    const temporary = join(parentDir, `.${basename(path)}.pi-rollback-${process.pid}-${randomUUID()}`);
     try {
       symlinkSync(state.target, temporary);
       renameSync(temporary, path);
@@ -379,8 +399,10 @@ export function restoreFileState(
     throw new Error(`Refusing to replace directory with a restored file: ${path} (move the directory aside first)`);
   }
   const content = readFileSync(blobPath(state.blob, blobRoot));
-  if (createHash("sha256").update(content).digest("hex") !== state.blob) throw new Error(`Corrupt rollback blob: ${state.blob}`);
-  writeAtomicFile(path, content, { mode: state.mode, fsync: options.fsync });
+  if (!options.preverified) {
+    if (createHash("sha256").update(content).digest("hex") !== state.blob) throw new Error(`Corrupt rollback blob: ${state.blob}`);
+  }
+  writeAtomicFile(path, content, { mode: state.mode, fsync: options.fsync, knownDirs: options.knownDirs });
 }
 
 /**

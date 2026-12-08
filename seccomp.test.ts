@@ -366,3 +366,132 @@ test("execWithSeccompCow drains fast background grandchildren without ENOSYS and
     assert.equal(unprivStillAlive, false, `unprivileged lingering daemon pid ${unprivDaemonPid} must be terminated and reaped`);
   }
 });
+
+test("finalizeSeccompReport consumes C-side after/afterSkipped directly and preserves legacy fallback", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-rb-sec-after-"));
+  const blobs = mkdtempSync(join(tmpdir(), "pi-rb-sec-after-blobs-"));
+  cleanup.push(dir, blobs);
+
+  const legacyFile = join(dir, "legacy.txt");
+  writeFileSync(legacyFile, "legacy-after\n");
+  const precomputedBlob = storeBlob(Buffer.from("c-after\n"), blobs);
+  const unchangedBlob = storeBlob(Buffer.from("same\n"), blobs);
+
+  const res = await finalizeSeccompReport(
+    {
+      version: 1,
+      entries: [
+        // C-side precomputed after (does not even touch disk)
+        {
+          path: join(dir, "virtual-c-after.txt"),
+          before: { kind: "missing" },
+          after: { kind: "file", blob: precomputedBlob, mode: 0o644 },
+        },
+        // C-side unchanged entry should still be filtered out of changes, kept in touchedPaths
+        {
+          path: join(dir, "virtual-unchanged.txt"),
+          before: { kind: "file", blob: unchangedBlob, mode: 0o644 },
+          after: { kind: "file", blob: unchangedBlob, mode: 0o644 },
+        },
+        // C-side afterSkipped entry should be skipped silently
+        {
+          path: join(dir, "virtual-skipped.txt"),
+          before: { kind: "missing" },
+          afterSkipped: true,
+        },
+        // Legacy entry without after field falls back to JS captureFileState
+        {
+          path: legacyFile,
+          before: { kind: "missing" },
+        },
+      ],
+      createdDirs: [],
+      gaps: [],
+    },
+    blobs,
+    DEFAULT_MAX_FILE_BYTES,
+  );
+
+  assert.equal(res.touchedPaths.length, 4);
+  assert.equal(res.changes.length, 2);
+  assert.equal(res.changes[0]!.path, join(dir, "virtual-c-after.txt"));
+  assert.deepEqual(res.changes[0]!.after, { kind: "file", blob: precomputedBlob, mode: 0o644 });
+  assert.equal(res.changes[1]!.path, legacyFile);
+  assert.equal(res.changes[1]!.after.kind, "file");
+});
+
+test("seccomp-cow invalidates seen_abs_raw on rename/link and handles >=64KiB hardware-hashed blobs", async () => {
+  if (process.platform !== "linux") return;
+  const probe = probeSeccompSupport(true);
+  if (!probe.supported) return;
+
+  const cwd = mkdtempSync(join(tmpdir(), "pi-rb-sec-cache-"));
+  const blobs = mkdtempSync(join(tmpdir(), "pi-rb-sec-cache-blobs-"));
+  cleanup.push(cwd, blobs);
+
+  const target = join(cwd, "target.txt");
+  const target2 = join(cwd, "target2.txt");
+  const victim = join(cwd, "victim.txt");
+  const victim2 = join(cwd, "victim2.txt");
+  const evilLink = join(cwd, "evil-link");
+  const bigFile = join(cwd, "big.bin");
+  writeFileSync(target, "orig-target\n");
+  writeFileSync(target2, "orig-target2\n");
+  writeFileSync(victim, "precious-victim\n");
+  writeFileSync(victim2, "precious-victim2\n");
+  symlinkSync(victim, evilLink);
+  const bigBefore = Buffer.alloc(128 * 1024, 0x41);
+  writeFileSync(bigFile, bigBefore);
+
+  // 1. Repeatedly write target via absolute path (populates seen_abs_raw),
+  //    then rename pre-existing symlink over target (no unlink/symlink syscall!),
+  //    then write through target -> must invalidate cache and snapshot victim before overwrite.
+  // 2. Repeatedly write target2, then rm + ln -s victim2 target2 -> unlink/symlink must not
+  //    re-poison seen_abs_raw before kernel executes, so writing through target2 snapshots victim2.
+  // 3. Also mutate a 128 KiB file (>= 64 KiB FICLONE/hardware-SHA256 threshold).
+  const cmd = [
+    `printf 'a\\n' >> ${JSON.stringify(target)}`,
+    `printf 'b\\n' >> ${JSON.stringify(target)}`,
+    `mv -f ${JSON.stringify(evilLink)} ${JSON.stringify(target)}`,
+    `printf 'pwned\\n' > ${JSON.stringify(target)}`,
+    `printf 'a\\n' >> ${JSON.stringify(target2)}`,
+    `printf 'b\\n' >> ${JSON.stringify(target2)}`,
+    `rm -f ${JSON.stringify(target2)}`,
+    `ln -s ${JSON.stringify(victim2)} ${JSON.stringify(target2)}`,
+    `printf 'pwned2\\n' > ${JSON.stringify(target2)}`,
+    `printf 'Z' >> ${JSON.stringify(bigFile)}`,
+  ].join(" && ");
+
+  const res = await execWithSeccompCow(cmd, cwd, {
+    onData: () => {},
+    blobRoot: blobs,
+  });
+  assert.equal(res.exitCode, 0);
+  assert.equal(readFileSync(victim, "utf8"), "pwned\n");
+  assert.equal(readFileSync(victim2, "utf8"), "pwned2\n");
+  assert.equal(readFileSync(bigFile).length, 128 * 1024 + 1);
+
+  const victimReal = realpathSync(victim);
+  const victim2Real = realpathSync(victim2);
+  assert.equal(
+    res.changes.some((c) => c.path === victimReal),
+    true,
+    "rename over cached absolute path must invalidate seen_abs_raw and snapshot symlink target",
+  );
+  assert.equal(
+    res.changes.some((c) => c.path === victim2Real),
+    true,
+    "unlink+symlink over cached absolute path must not re-poison seen_abs_raw",
+  );
+
+  // Restore all changes and verify victim, victim2, target, target2, evilLink, and 128 KiB file are intact
+  for (let i = res.changes.length - 1; i >= 0; i -= 1) {
+    restoreFileState(res.changes[i]!.path, res.changes[i]!.before, blobs);
+  }
+  assert.equal(readFileSync(victim, "utf8"), "precious-victim\n");
+  assert.equal(readFileSync(victim2, "utf8"), "precious-victim2\n");
+  assert.equal(readFileSync(target, "utf8"), "orig-target\n");
+  assert.equal(readFileSync(target2, "utf8"), "orig-target2\n");
+  assert.equal(lstatSync(evilLink).isSymbolicLink(), true);
+  assert.equal(Buffer.compare(readFileSync(bigFile), bigBefore), 0);
+});

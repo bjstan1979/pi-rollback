@@ -106,6 +106,8 @@ export interface SeccompExecResult {
 interface RawCowReportEntry {
   path: string;
   before: FileState;
+  after?: FileState;
+  afterSkipped?: boolean;
 }
 
 interface RawCowReport {
@@ -271,7 +273,7 @@ export function ensureSeccompHelperBinary(
   }
   mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
   const tmpOut = join(cacheDir, `.${binName}.${process.pid}.${randomUUID()}`);
-  const compiler = spawnSync("gcc", ["-O2", "-Wall", "-Wextra", src, "-o", tmpOut], {
+  const compiler = spawnSync("gcc", ["-O2", "-Wall", "-Wextra", src, "-o", tmpOut, "-ldl"], {
     encoding: "utf8",
     timeout: 30_000,
   });
@@ -427,7 +429,7 @@ export async function finalizeSeccompReport(
     return { changes: [], createdDirs: [], touchedPaths: [], gaps: [] };
   }
   const rawEntries = report.entries ?? [];
-  const useFsync = rawEntries.length <= 32;
+  const useFsync = false;
   const changes: OverlayFileChange[] = [];
   const touchedPaths: string[] = [];
   const gapDedup = new Set<string>();
@@ -447,23 +449,28 @@ export async function finalizeSeccompReport(
   for (let i = 0; i < rawEntries.length; i += 1) {
     const entry = rawEntries[i]!;
     touchedPaths.push(entry.path);
-    let st: ReturnType<typeof lstatSync> | undefined;
-    try {
-      st = lstatSync(entry.path, { throwIfNoEntry: false });
-    } catch {}
-    if (st && !st.isFile() && !st.isSymbolicLink()) {
-      // Path is now a directory/fifo/socket; skip silently.
-      continue;
-    }
-    if (st && st.isFile() && maxFileBytes > 0 && st.size > maxFileBytes) {
-      pushGap("large-file", `large file >${formatByteSize(maxFileBytes)} (${basename(entry.path)})`);
-      continue;
-    }
+    if (entry.afterSkipped) continue;
     let after: FileState;
-    try {
-      after = captureFileState(entry.path, blobRoot, { fsync: useFsync });
-    } catch {
-      continue;
+    if (entry.after !== undefined) {
+      after = entry.after;
+    } else {
+      let st: ReturnType<typeof lstatSync> | undefined;
+      try {
+        st = lstatSync(entry.path, { throwIfNoEntry: false });
+      } catch {}
+      if (st && !st.isFile() && !st.isSymbolicLink()) {
+        // Path is now a directory/fifo/socket; skip silently.
+        continue;
+      }
+      if (st && st.isFile() && maxFileBytes > 0 && st.size > maxFileBytes) {
+        pushGap("large-file", `large file >${formatByteSize(maxFileBytes)} (${basename(entry.path)})`);
+        continue;
+      }
+      try {
+        after = captureFileState(entry.path, blobRoot, { fsync: useFsync });
+      } catch {
+        continue;
+      }
     }
     if (!sameFileState(entry.before, after)) {
       changes.push({ path: entry.path, before: entry.before, after });

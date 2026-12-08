@@ -110,7 +110,6 @@ import {
   activeRedo,
   checkpoints,
   compactTimestamp,
-  countMutationFiles,
   currentSeq,
   describeCheckpoint,
   fileEditFailureStreak,
@@ -215,12 +214,14 @@ function pruneCreatedDirsForRollback(
   sandboxed: boolean,
   cwd: string,
   applied: AppliedState[],
+  knownDirs?: Set<string>,
 ): void {
   if (!dirs?.length) return;
   const sorted = [...new Set(dirs)].sort((a, b) => b.length - a.length);
   for (const dir of sorted) {
     if (sandboxed && !isWithin(cwd, dir, false)) continue;
     if (removeEmptyDirSafe(dir)) {
+      knownDirs?.delete(dir);
       applied.push({ kind: "mkdir", path: dir });
     }
   }
@@ -240,12 +241,13 @@ function preflightFileMutations(
   blobRoot?: string,
 ): void {
   const priorRoots: string[] = [];
+  const verifiedBlobs = new Set<string>();
   const checkFile = (path: string, state: FileState): void => {
     if (sandboxed && !isWithin(cwd, path)) throw new Error(`Sandbox rollback refused external path: ${path}`);
     if (priorRoots.some((root) => isWithin(root, path))) {
-      verifyBlobIntegrity(state, blobRoot);
+      verifyBlobIntegrity(state, blobRoot, verifiedBlobs);
     } else {
-      verifyRestoreFileState(path, state, blobRoot);
+      verifyRestoreFileState(path, state, blobRoot, verifiedBlobs);
     }
   };
   for (const mutation of selected) {
@@ -275,7 +277,7 @@ async function applyMutation(
   blobRoot: string | undefined,
   extraStores: readonly string[],
   applied: AppliedState[],
-  ioOptions: { fsync?: boolean } = {},
+  ioOptions: { fsync?: boolean; preverified?: boolean; knownDirs?: Set<string> } = {},
 ): Promise<{ files: number }> {
   if (mutation.kind === "file") {
     if (sandboxed && !isWithin(cwd, mutation.path)) throw new Error(`Sandbox rollback refused external path: ${mutation.path}`);
@@ -283,7 +285,7 @@ async function applyMutation(
     const undo: AppliedState = { kind: "file", path: mutation.path, state: captureFileState(mutation.path, blobRoot, ioOptions) };
     restoreFileState(mutation.path, mutation[side], blobRoot, ioOptions);
     applied.push(undo);
-    if (side === "before") pruneCreatedDirsForRollback(mutation.createdDirs, sandboxed, cwd, applied);
+    if (side === "before") pruneCreatedDirsForRollback(mutation.createdDirs, sandboxed, cwd, applied, ioOptions.knownDirs);
     return { files: 1 };
   }
   if (mutation.kind === "batch") {
@@ -308,12 +310,13 @@ async function applyMutation(
         applied.push(undo);
         count += 1;
       }
-      pruneCreatedDirsForRollback(mutation.createdDirs, sandboxed, cwd, applied);
+      pruneCreatedDirsForRollback(mutation.createdDirs, sandboxed, cwd, applied, ioOptions.knownDirs);
     }
     return { files: count };
   }
   if (sandboxed && resolve(mutation.root) !== resolve(cwd)) throw new Error(`Sandbox rollback refused external root: ${mutation.root}`);
   const restored = await restore(pi, mutation.root, mutation[side], mutation.storeBase, extraStores);
+  ioOptions.knownDirs?.clear();
   applied.push({ kind: "root", root: mutation.root, tree: restored.before, storeBase: mutation.storeBase });
   return { files: restored.files };
 }
@@ -1175,7 +1178,7 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
         };
       } else {
         preflightFileMutations(selected, "before", sandboxed, ctx.cwd, options.blobRoot);
-        const restoreIo = { fsync: countMutationFiles(selected) <= 32 };
+        const restoreIo = { fsync: false, preverified: true, knownDirs: new Set<string>() };
         try {
           for (const mutation of selected) {
             const outcome = await applyMutation(pi, mutation, "before", sandboxed, ctx.cwd, options.blobRoot, extraStores, applied, restoreIo);
@@ -1294,7 +1297,7 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
         await assertRedoGuards(pi, redo, options.blobRoot, extraStores);
         preflightFileMutations(redo.mutations ?? [], "after", sandboxed, ctx.cwd, options.blobRoot);
         const redoMutations = redo.mutations ?? [];
-        const redoIo = { fsync: countMutationFiles(redoMutations) <= 32 };
+        const redoIo = { fsync: false, preverified: true, knownDirs: new Set<string>() };
         try {
           for (const mutation of redoMutations) {
             const outcome = await applyMutation(pi, mutation, "after", sandboxed, ctx.cwd, options.blobRoot, extraStores, applied, redoIo);
