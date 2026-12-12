@@ -807,14 +807,26 @@ function pruneBlobs(
 
   const protectedBlobs = new Set<string>(options.protectedBlobs ?? []);
   const manifestBlobs = new Set<string>();
-  if (options.sessionsDir) {
-    try {
+  // Background pre-images may exist for hours before any Pi process
+  // can append their mutations. Protect retained task journals during GC.
+  try {
+    const sessions = join(layoutRoot, "sessions");
+    if (tryLstat(sessions)?.isDirectory()) {
+      for (const session of readdirSync(sessions, { withFileTypes: true })) {
+        if (!session.isDirectory() || !HASH.test(session.name)) continue;
+        const dir = join(sessions, session.name, "background");
+        if (tryLstat(dir)?.isDirectory()) {
+          collectSessionProtectedBlobs(dir, leased, 0, 0, protectedBlobs, manifestBlobs);
+        }
+      }
+    }
+    if (options.sessionsDir) {
       collectSessionProtectedBlobs(resolve(options.sessionsDir), leased, now, options.config.retentionMs, protectedBlobs, manifestBlobs);
       expandManifestProtectedBlobs(blobRoot, manifestBlobs, protectedBlobs);
-    } catch (error) {
-      report.errors.push(`Could not scan session blob references (skipping blob GC): ${String(error)}`);
-      return;
     }
+  } catch (error) {
+    report.errors.push(`Could not scan session blob references (skipping blob GC): ${String(error)}`);
+    return;
   }
 
   interface BlobEntry {

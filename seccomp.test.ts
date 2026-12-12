@@ -10,6 +10,7 @@ import {
   execWithSeccompCow,
   finalizeSeccompReport,
   formatSeccompEngineStatus,
+  parseBackgroundDrainMs,
   parseIgnorePaths,
   parseMaxFileBytes,
   parseSeccompEnabled,
@@ -31,16 +32,24 @@ test("seccomp config parsers honor env > settings > defaults and expand ~ paths"
   const settings = join(dir, "settings.json");
 
   assert.equal(parseSeccompEnabled(settings, {}), process.platform === "linux");
+  assert.equal(parseBackgroundDrainMs(settings, {}), 3000);
   assert.equal(parseMaxFileBytes(settings, {}), DEFAULT_MAX_FILE_BYTES);
   assert.deepEqual(parseIgnorePaths(settings, {}), []);
 
   writeFileSync(settings, JSON.stringify({
     PI_ROLLBACK_SECCOMP_BASH: false,
+    PI_ROLLBACK_BACKGROUND_DRAIN_MS: 1250,
     PI_ROLLBACK_MAX_FILE_BYTES: 8 * 1024 * 1024,
     PI_ROLLBACK_IGNORE_PATHS: ["/mnt/nas", "~/datasets"],
   }));
 
   assert.equal(parseSeccompEnabled(settings, {}), false);
+  assert.equal(parseBackgroundDrainMs(settings, {}), 1250);
+  assert.equal(parseBackgroundDrainMs(settings, { PI_ROLLBACK_BACKGROUND_DRAIN_MS: "0" }), 0);
+  assert.equal(parseBackgroundDrainMs(settings, { PI_ROLLBACK_BACKGROUND_DRAIN_MS: "60000" }), 60000);
+  for (const invalid of ["-1", "100ms", "0.5", "60001"]) {
+    assert.equal(parseBackgroundDrainMs(settings, { PI_ROLLBACK_BACKGROUND_DRAIN_MS: invalid }), 1250);
+  }
   assert.equal(parseSeccompEnabled(settings, { PI_ROLLBACK_SECCOMP_BASH: "1" }), true);
   assert.equal(parseMaxFileBytes(settings, {}), 8 * 1024 * 1024);
   assert.equal(parseMaxFileBytes(settings, { PI_ROLLBACK_MAX_FILE_BYTES: "0" }), 0);
@@ -265,11 +274,12 @@ test("execWithSeccompCow drains fast background grandchildren without ENOSYS and
   const bgFile = join(cwd, "bg-done.txt");
   const bgErr = join(cwd, "bg-err.txt");
   const fastRes = await execWithSeccompCow(
-    `(sleep 0.06; echo from-grandchild > ${JSON.stringify(bgFile)} 2> ${JSON.stringify(bgErr)}) >/dev/null 2>&1 &`,
+    `(sleep 0.65; echo from-grandchild > ${JSON.stringify(bgFile)} 2> ${JSON.stringify(bgErr)}) >/dev/null 2>&1 & disown`,
     cwd,
     { onData: () => {}, blobRoot: blobs },
   );
   assert.equal(fastRes.exitCode, 0);
+  assert.equal(fastRes.backgroundCleanup, false);
   assert.equal(existsSync(bgFile), true, "fast background grandchild write must succeed without ENOSYS or premature SIGKILL");
   assert.equal(readFileSync(bgFile, "utf8"), "from-grandchild\n");
   assert.equal(readFileSync(bgErr, "utf8"), "");
@@ -290,11 +300,12 @@ test("execWithSeccompCow drains fast background grandchildren without ENOSYS and
   const slowRes = await execWithSeccompCow(
     `sleep 30 >/dev/null 2>&1 & echo $! > ${JSON.stringify(pidFile)}`,
     cwd,
-    { onData: () => {}, blobRoot: blobs },
+    { onData: () => {}, blobRoot: blobs, backgroundDrainMs: 150 },
   );
   const elapsedMs = Date.now() - startedAt;
   assert.equal(slowRes.exitCode, 0);
-  assert.ok(elapsedMs < 4000, `expected bounded teardown (<4s), took ${elapsedMs}ms`);
+  assert.equal(slowRes.backgroundCleanup, true);
+  assert.ok(elapsedMs >= 140 && elapsedMs < 2500, `expected configured drain, took ${elapsedMs}ms`);
   const daemonPid = Number(readFileSync(pidFile, "utf8").trim());
   assert.ok(Number.isInteger(daemonPid) && daemonPid > 0, `expected valid daemon pid, got ${daemonPid}`);
   let stillAlive = false;
@@ -347,6 +358,7 @@ test("execWithSeccompCow drains fast background grandchildren without ENOSYS and
       cwd,
       {
         onData: () => {},
+        backgroundDrainMs: 100,
         blobRoot: blobs,
         binaryPath: probe.binaryPath,
         mode: "unprivileged",
@@ -354,6 +366,7 @@ test("execWithSeccompCow drains fast background grandchildren without ENOSYS and
       },
     );
     assert.equal(unprivSlowRes.exitCode, 0);
+    assert.equal(unprivSlowRes.backgroundCleanup, true);
     const unprivDaemonPid = Number(readFileSync(unprivPidFile, "utf8").trim());
     assert.ok(Number.isInteger(unprivDaemonPid) && unprivDaemonPid > 0);
     let unprivStillAlive = false;
@@ -365,6 +378,32 @@ test("execWithSeccompCow drains fast background grandchildren without ENOSYS and
     }
     assert.equal(unprivStillAlive, false, `unprivileged lingering daemon pid ${unprivDaemonPid} must be terminated and reaped`);
   }
+});
+
+test("background drain does not delay foreground exit or prevent timeout rollback", async () => {
+  if (process.platform !== "linux" || !probeSeccompSupport().supported) return;
+  const cwd = mkdtempSync(join(tmpdir(), "pi-rb-sec-drain-"));
+  cleanup.push(cwd);
+  const options = { onData: () => {}, blobRoot: join(cwd, "blobs") };
+  const foreground = await execWithSeccompCow("exit 7", cwd, { ...options, backgroundDrainMs: 0 });
+  assert.equal(foreground.exitCode, 7);
+  assert.equal(foreground.backgroundCleanup, false);
+
+  const target = join(cwd, "target");
+  writeFileSync(target, "original");
+  let output = "";
+  const start = Date.now();
+  const result = await execWithSeccompCow("echo changed > target; sleep 10 & echo $!", cwd, {
+    ...options,
+    onData: (data) => { output += data.toString(); },
+    backgroundDrainMs: 60_000,
+    timeout: 0.6,
+  });
+  assert.equal(result.timedOut, true);
+  assert.ok(Date.now() - start < 3500, "timeout must interrupt the drain");
+  assert.match(output.trim(), /^[1-9]\d*$/);
+  assert.throws(() => process.kill(Number(output.trim()), 0), { code: "ESRCH" });
+  assert.equal(readFileSync(target, "utf8"), "original");
 });
 
 test("finalizeSeccompReport consumes C-side after/afterSkipped directly and preserves legacy fallback", async () => {

@@ -66,7 +66,7 @@ export default function probe(pi: any) {
 }
 `;
 
-async function loadRollback(t, { deepTracking = false, seccompBash = false, overlayBash = false, work: customWork } = {}) {
+async function loadRollback(t, { deepTracking = false, seccompBash = false, overlayBash = false, work: customWork, settings = {} } = {}) {
 	const work = customWork ?? await mkdtemp(join(tmpdir(), "pi-rb-work-"));
 	const layout = await mkdtemp(join(tmpdir(), "pi-rb-layout-"));
 	const blobs = await mkdtemp(join(tmpdir(), "pi-rb-blobs-"));
@@ -86,6 +86,7 @@ async function loadRollback(t, { deepTracking = false, seccompBash = false, over
 	process.env.PI_ROLLBACK_TEST_LAYOUT = layout;
 	process.env.PI_ROLLBACK_TEST_BLOBS = blobs;
 	process.env.PI_ROLLBACK_TEST_SETTINGS = join(agentDir, "settings.json");
+	await writeFile(process.env.PI_ROLLBACK_TEST_SETTINGS, JSON.stringify(settings));
 	process.env.PI_ROLLBACK_DEEP_TRACKING = deepTracking ? "1" : "0";
 	process.env.PI_ROLLBACK_TEST_SECCOMP = seccompBash ? "1" : "0";
 	process.env.PI_ROLLBACK_TEST_OVERLAY = overlayBash ? "1" : "0";
@@ -786,6 +787,23 @@ test("batch mutations, empty directory cleanup, and disabled gap records work th
 	assert.equal(existsSync(nestedA), false);
 	assert.equal(existsSync(nestedB), false);
 	assert.equal(existsSync(join(h.work, "pkg")), false);
+});
+
+test("seccomp bash guides the agent to bg_task and reports cleanup even when the shell succeeded", async (t) => {
+	const h = await loadRollback(t, { seccompBash: true, settings: { PI_ROLLBACK_BACKGROUND_DRAIN_MS: 200 } });
+	const bash = h.extension.tools.get("bash")?.definition;
+	if (!bash) return t.skip("seccomp-cow unavailable");
+	assert.match(bash.description, /bg_task/);
+	assert.match(bash.promptGuidelines.join(" "), /200 ms.*bg_task.*spawn/);
+	await h.runCommand("rollback", "status");
+	assert.match(h.notifications.at(-1).message, /background drain: 200 ms/);
+	await h.beginTurn();
+	const normal = await h.runTool("bash", { command: "echo normal" });
+	assert.equal(normal.content[0].text.trim(), "normal");
+	const result = await h.runTool("bash", { command: "sleep 15 >/dev/null 2>&1 & echo started" });
+	assert.match(result.content[0].text, /started[\s\S]*cleanup 200 ms.*bg_task/);
+	assert.match(h.notifications.at(-1).message, /cleanup 200 ms/);
+	await assert.rejects(h.runTool("bash", { command: "sleep 10", timeout: 0.3 }), /timed out after 0.3 seconds/);
 });
 
 test("seccomp-cow unified bash engine captures cross-directory opaque script writes and rolls back byte-for-byte", async (t) => {

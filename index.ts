@@ -52,6 +52,7 @@ import {
 import {
   execWithSeccompCow,
   formatSeccompEngineStatus,
+  parseBackgroundDrainMs,
   parseIgnorePaths,
   parseMaxFileBytes,
   parseSeccompEnabled,
@@ -124,6 +125,7 @@ import {
   resolvedCheckpoints,
   rollbackEnabledState,
 } from "./targets.js";
+import { createBackgroundTracking } from "./background.js";
 import { openRollbackPicker } from "./picker.js";
 
 export {
@@ -435,6 +437,7 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
       : parseSeccompEnabled(settingsPath, options.pruneEnv?.PI_ROLLBACK_SECCOMP_BASH !== undefined ? options.pruneEnv : process.env));
   const maxFileBytes = options.maxFileBytes
     ?? parseMaxFileBytes(settingsPath, options.pruneEnv ?? process.env);
+  const backgroundDrainMs = parseBackgroundDrainMs(settingsPath, options.pruneEnv ?? process.env);
   const ignorePaths = options.ignorePaths
     ?? parseIgnorePaths(settingsPath, options.pruneEnv ?? process.env);
   const seccompProbe = !sandboxed && seccompEnabled
@@ -661,6 +664,14 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
     }]);
   };
 
+  const background = createBackgroundTracking(pi, {
+    root: normalLayoutRoot, blobRoot: options.blobRoot, binary: seccompProbe?.binaryPath,
+    ...overlayLimits, maxFileBytes, drainMs: backgroundDrainMs, ignorePaths,
+    enabled: () => !sandboxed && !rollbackDisabled && seccompEnabled,
+    navigating: () => !!activeNavOp,
+    append: (ctx, changes, dirs) => { appendFileBatch(ctx, changes, dirs, "tool"); },
+  });
+
   const recordGap = (ctx: CheckpointContext, reason: RollbackGapRecord["reason"], detail: string): void => {
     pi.appendEntry(GAP_TYPE, {
       version: 1,
@@ -801,6 +812,7 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
     }
     appendMutationRecords(ctx, batch);
     pendingRoots.clear();
+    if (!activeNavOp) await background.sync(ctx);
   };
 
   const captureBashFileHints = (
@@ -863,8 +875,14 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
         reason: `A rollback to "${pendingToolRollback.targetLabel}" is already queued and waiting for this response to finish. Do NOT call any more tools — end your response now so the rollback executes immediately.`,
       };
     }
+    const bgInput = event.input as { action?: string; ssh?: unknown } | undefined;
+    const bgLaunch = event.toolName === "bg_task_spawn" || event.toolName === "bg_task_watch" ||
+      (event.toolName === "bg_task" && (bgInput?.action === "spawn" || bgInput?.action === "watch"));
+    if (!rollbackDisabled && !sandboxed && seccompEnabled && bgLaunch && !bgInput?.ssh && !background.available()) {
+      return { block: true, reason: "Background rollback adapter missing. Use foreground bash for tracked writes." };
+    }
     if (rollbackDisabled) {
-      if (!disabledGapRecorded && GAP_MUTATING_TOOLS.has(event.toolName)) {
+      if (!disabledGapRecorded && (bgLaunch || GAP_MUTATING_TOOLS.has(event.toolName))) {
         disabledGapRecorded = true;
         try {
           recordGap(ctx, "disabled", "rollback disabled");
@@ -877,6 +895,10 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
       // must degrade to a warning, never escape the hook and block the tool.
       protectCurrent(ctx);
       if (sandboxed) return;
+      if ((bgLaunch || GAP_MUTATING_TOOLS.has(event.toolName)) && background.count(ctx)) {
+        flushPendingFiles(ctx);
+        await background.sync(ctx);
+      }
       const canonicalCwdForTool = existsSync(ctx.cwd) ? canonicalMutationPath(ctx.cwd, ctx.cwd) : resolve(ctx.cwd);
       for (const path of mutationPaths(event.toolName, event.input, ctx.cwd, false)) {
         if (!pendingFiles.has(path)) {
@@ -1001,6 +1023,14 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
       pendingRoots.clear();
     }
     syncRollbackUiStatus(ctx);
+    try {
+      if (background.count(ctx)) {
+        protectCurrent(ctx);
+        await background.sync(ctx);
+      }
+    } catch (error) {
+      notify(ctx, String(error));
+    }
     try {
       await executePrune(ctx, true);
     } catch (error) {
@@ -1149,9 +1179,12 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
       activeNavOp = "rollback";
       acquiredLock = true;
       pendingToolRollback = undefined;
-      await flushPending(ctx);
-      await captureExternalChanges(ctx, true);
       target = findCheckpoint(ctx, args);
+      background.assertCovered(ctx, target.resolvedEntryId);
+      await flushPending(ctx);
+      await background.sync(ctx, true);
+      background.assertCovered(ctx, target.resolvedEntryId);
+      await captureExternalChanges(ctx, true);
       const sourceEntryId = ctx.sessionManager.getLeafId();
       if (!sourceEntryId) throw new Error("No active session entry to redo");
       let files = 0;
@@ -1222,6 +1255,7 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
         });
         return;
       }
+      background.afterRestore(ctx);
       publishRollbackResult({
         requestId: args.requestId,
         ok: true,
@@ -1278,6 +1312,7 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
       const active = activeRedo(ctx);
       if (!active || ctx.sessionManager.getLeafId() !== active.entryId) throw new Error("Nothing to redo, or the rollback branch has advanced");
       await flushPending(ctx);
+      if (background.count(ctx)) throw new Error("Redo unavailable while background journals are pending");
       if (ctx.sessionManager.getLeafId() !== active.entryId) throw new Error("Redo unavailable because files changed after rollback");
       const redo = active.data;
       let files = 0;
@@ -1339,7 +1374,7 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
     if (rollbackDisabled) return;
     try {
       protectCurrent(ctx);
-      if (pendingFiles.size || pendingRoots.size) await flushPending(ctx);
+      if (pendingFiles.size || pendingRoots.size || background.count(ctx)) await flushPending(ctx);
       await executePrune(ctx, true);
     } catch (error) {
       notify(ctx, `Rollback pruning warning: ${String(error)}`);
@@ -1467,7 +1502,7 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
           syncRollbackUiStatus(ctx);
           const count = checkpoints(ctx).length;
           const engineDesc = seccompActive
-            ? formatSeccompEngineStatus(seccompProbe)
+            ? `${formatSeccompEngineStatus(seccompProbe)} · background drain: ${backgroundDrainMs} ms · bg_task: ${background.available() ? "adapter ready" : "unavailable"} (${background.count(ctx)} pending)`
             : overlayActive
               ? `overlay (${overlayProbe?.backend ?? "auto"})`
               : "journal-only";
@@ -1620,8 +1655,7 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
     },
   });
 
-  // Primary unified Linux bash engine: kernel-level seccomp-unotify Pre-Write COW (100% full-filesystem coverage).
-  // Automatically falls back to OverlayFS when seccomp-unotify is unavailable (e.g. nested seccomp EBUSY or kernel < 5.0).
+  // Both seccomp backends supervise the command tree until the journal is finalized.
   const createBashDef = (piCodingAgent as Record<string, unknown>).createBashToolDefinition as
     | typeof piCodingAgent.createBashToolDefinition
     | undefined;
@@ -1629,8 +1663,15 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
     | typeof piCodingAgent.createLocalBashOperations
     | undefined;
   if (seccompActive && typeof createBashDef === "function" && typeof createLocalBashOps === "function") {
+    const bashDef = createBashDef(process.cwd());
+    const backgroundAdvice = 'For long-running background work use bg_task(action="spawn", command=...) when available, or run in the foreground and wait.';
     pi.registerTool({
-      ...createBashDef(process.cwd()),
+      ...bashDef,
+      description: `${bashDef.description} ${backgroundAdvice}`,
+      promptGuidelines: [
+        ...(bashDef.promptGuidelines ?? []),
+        `With pi-rollback tracking, bash starts cleaning up remaining processes ${backgroundDrainMs} ms after shell exit, even with nohup, setsid, disown or &. ${backgroundAdvice} Run the command directly in bg_task without a trailing &. Local bg_task spawn and watch use independent rollback monitors when the adapter is active. Remote writes are outside rollback.`,
+      ],
       async execute(toolCallId: string, params: any, signal: AbortSignal | undefined, onUpdate: any, ctx: any) {
         const effectiveCwd = ctx.cwd || process.cwd();
         if (rollbackDisabled) {
@@ -1681,6 +1722,7 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
                 signal: execOpts.signal,
                 timeout: execOpts.timeout,
                 env: execOpts.env,
+                backgroundDrainMs,
                 blobRoot: options.blobRoot,
                 maxFileBytes,
                 maxFiles: overlayLimits.maxFiles,
@@ -1699,8 +1741,13 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
               notify(ctx, `Rollback seccomp-cow execution failed (${String(error)}); fell back to local bash (${summary}).`);
               return localOps.exec(command, execCwd, execOpts);
             }
-            if (res.aborted || res.timedOut) {
-              return { exitCode: res.exitCode };
+            if (res.aborted) throw new Error("aborted");
+            if (res.timedOut) throw new Error(`timeout:${execOpts.timeout}`);
+            if (res.backgroundCleanup) {
+              // Include this in the tool result even when there is no interactive UI.
+              const warning = `pi-rollback started background process cleanup ${backgroundDrainMs} ms after bash exited. Check task state before retrying. ${backgroundAdvice}`;
+              execOpts.onData(Buffer.from(`\n[${warning}]\n`));
+              notify(ctx, warning);
             }
             for (const p of res.touchedPaths) pendingFiles.delete(p);
             for (const gap of res.gaps) {

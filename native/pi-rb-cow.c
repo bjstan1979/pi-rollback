@@ -378,8 +378,12 @@ static bool strset_add(StrSet *set, const char *s) {
 static struct {
     const char *blob_root;
     const char *report_path;
+    const char *journal_path;
+    FILE *journal;
     const char *env_file;
     const char *work_cwd;
+    int background_drain_ms;
+    bool background_cleanup;
     uint64_t max_file_bytes;
     uint64_t max_files;
     uint64_t max_bytes;
@@ -458,6 +462,28 @@ static bool is_ignored_path(const char *path) {
     return false;
 }
 
+static void write_json_str(FILE *fp, const char *s);
+static void write_before(FILE *fp, const SnapshotRecord *r);
+
+/* One private append-only log per background invocation. Flush each first
+ * touch while the tracee is still stopped. A broken journal must not let
+ * further writes through or produce a successful final report. */
+static void journal_event(const char *kind, const char *value, const SnapshotRecord *rec) {
+    FILE *fp = G.journal;
+    if (!fp) return;
+    struct timespec now;
+    clock_gettime(CLOCK_REALTIME, &now);
+    fprintf(fp, "{\"us\":%lld,", (long long)now.tv_sec * 1000000 + now.tv_nsec / 1000);
+    if (rec) {
+        write_before(fp, rec);
+    } else {
+        fprintf(fp, "\"%s\":", kind);
+        write_json_str(fp, value);
+    }
+    fputs("}\n", fp);
+    if (fflush(fp) || ferror(fp)) _exit(125);
+}
+
 static void record_gap(const char *reason, const char *detail) {
     char key[PATH_MAX + 64];
     snprintf(key, sizeof(key), "%s:%s", reason, detail);
@@ -469,6 +495,7 @@ static void record_gap(const char *reason, const char *detail) {
     G.gaps[G.gap_count].reason = strdup(reason);
     G.gaps[G.gap_count].detail = strdup(detail);
     G.gap_count += 1;
+    journal_event("gap", detail, NULL);
 }
 
 static void record_created_dir(const char *path) {
@@ -478,6 +505,7 @@ static void record_created_dir(const char *path) {
         G.created_dirs = realloc(G.created_dirs, G.created_dir_cap * sizeof(char *));
     }
     G.created_dirs[G.created_dir_count++] = strdup(path);
+    journal_event("dir", path, NULL);
 }
 
 static void push_snapshot(const char *path, FileStateKind kind, const char *blob, unsigned int mode, const char *symlink_target) {
@@ -495,6 +523,7 @@ static void push_snapshot(const char *path, FileStateKind kind, const char *blob
     }
     rec->mode = mode;
     rec->symlink_target = symlink_target ? strdup(symlink_target) : NULL;
+    journal_event(NULL, NULL, rec);
 }
 
 /* -------------------- Filesystem & Blob Helpers -------------------- */
@@ -740,14 +769,14 @@ static void snapshot_path_before(const char *path) {
             strset_add(&G.seen_paths, path);
             if (check_bulk_cap(0)) return;
             push_snapshot(path, STATE_MISSING, NULL, 0, NULL);
-        }
+        } else if (G.journal) record_gap("stat-failed", path);
         return;
     }
 
     if (S_ISLNK(st.st_mode)) {
         char target[PATH_MAX];
         ssize_t n = readlink(path, target, sizeof(target) - 1);
-        if (n < 0) return;
+        if (n < 0) { if (G.journal) record_gap("readlink-failed", path); return; }
         target[n] = '\0';
         strset_add(&G.seen_paths, path);
         if (check_bulk_cap(0)) return;
@@ -773,7 +802,7 @@ static void snapshot_path_before(const char *path) {
         char digest[65];
         if (store_file_blob(path, fsz, digest)) {
             push_snapshot(path, STATE_FILE, digest, (unsigned int)(st.st_mode & 0777), NULL);
-        }
+        } else if (G.journal) record_gap("blob-failed", path);
         return;
     }
 
@@ -1447,6 +1476,20 @@ static void write_json_str(FILE *fp, const char *s) {
     fputc('"', fp);
 }
 
+static void write_before(FILE *fp, const SnapshotRecord *r) {
+    fputs("\"path\":", fp);
+    write_json_str(fp, r->path);
+    if (r->kind == STATE_MISSING) {
+        fputs(",\"before\":{\"kind\":\"missing\"}", fp);
+    } else if (r->kind == STATE_SYMLINK) {
+        fputs(",\"before\":{\"kind\":\"symlink\",\"target\":", fp);
+        write_json_str(fp, r->symlink_target ? r->symlink_target : "");
+        fputs("}", fp);
+    } else {
+        fprintf(fp, ",\"before\":{\"kind\":\"file\",\"blob\":\"%s\",\"mode\":%u}", r->blob, r->mode);
+    }
+}
+
 static bool write_report(void) {
     if (!G.report_path) return true;
     char tmp[PATH_MAX];
@@ -1460,18 +1503,9 @@ static bool write_report(void) {
     for (size_t i = 0; i < G.record_count; ++i) {
         if (i > 0) fputc(',', fp);
         const SnapshotRecord *r = &G.records[i];
-        fputs("{\"path\":", fp);
-        write_json_str(fp, r->path);
-        if (r->kind == STATE_MISSING) {
-            fputs(",\"before\":{\"kind\":\"missing\"}", fp);
-        } else if (r->kind == STATE_SYMLINK) {
-            fputs(",\"before\":{\"kind\":\"symlink\",\"target\":", fp);
-            write_json_str(fp, r->symlink_target ? r->symlink_target : "");
-            fputs("}", fp);
-        } else {
-            fprintf(fp, ",\"before\":{\"kind\":\"file\",\"blob\":\"%s\",\"mode\":%u}", r->blob, r->mode);
-        }
-        if (!g_got_signal) {
+        fputc('{', fp);
+        write_before(fp, r);
+        if (!g_got_signal || G.journal) {
             struct stat ast;
             if (lstat(r->path, &ast) != 0) {
                 if (errno == ENOENT || errno == ENOTDIR) {
@@ -1530,6 +1564,8 @@ static bool write_report(void) {
         fputc('}', fp);
     }
     fputs("]", fp);
+    if (G.journal) fprintf(fp, ",\"journalBytes\":%lld", (long long)ftello(G.journal));
+    if (G.background_cleanup) fputs(",\"backgroundCleanup\":true", fp);
     if (G.bulk_bypass) {
         fprintf(fp, ",\"skippedBulk\":{\"reason\":\"%s\",\"files\":%llu,\"bytes\":%llu,\"limit\":%llu}",
                 G.bulk_reason,
@@ -1538,11 +1574,11 @@ static bool write_report(void) {
                 (unsigned long long)G.bulk_limit);
     }
     fputs("}\n", fp);
-    fflush(fp);
+    if (fflush(fp) || ferror(fp)) { fclose(fp); unlink(tmp); return false; }
     if (G.has_drop_id && geteuid() == 0) {
         if (fchown(fileno(fp), G.drop_uid, G.drop_gid) != 0) { /* best effort */ }
     }
-    fclose(fp);
+    if (fclose(fp)) { unlink(tmp); return false; }
     if (rename(tmp, G.report_path) != 0) {
         unlink(tmp);
         return false;
@@ -1742,6 +1778,39 @@ static void pidlist_signal_all(const PidList *list, int sig) {
     }
 }
 
+typedef struct {
+    int64_t deadline_ms;
+    bool sent_term;
+    bool sent_kill;
+} BackgroundDrain;
+
+static void begin_background_drain(BackgroundDrain *drain) {
+    g_child_pid = -1; /* The shell PID may be reused while descendants finish. */
+    drain->deadline_ms = monotonic_ms() + G.background_drain_ms;
+}
+
+/* Both backends keep servicing writes until the last descendant exits or
+ * cleanup starts. Cancellation skips the normal drain, even partway through.
+ * Return the next poll timeout, or zero when the final reap window expires. */
+static int advance_background_drain(BackgroundDrain *drain, pid_t pid, const PidList *tids) {
+    int64_t now = monotonic_ms();
+    if (!drain->sent_term && (g_got_signal || now >= drain->deadline_ms)) {
+        drain->sent_term = true;
+        G.background_cleanup = !g_got_signal;
+        kill(-pid, SIGTERM);
+        if (tids) pidlist_signal_all(tids, SIGTERM);
+        drain->deadline_ms = now + (g_got_signal ? 200 : 500);
+    } else if (drain->sent_term && !drain->sent_kill && now >= drain->deadline_ms) {
+        drain->sent_kill = true;
+        kill(-pid, SIGKILL);
+        if (tids) pidlist_signal_all(tids, SIGKILL);
+        drain->deadline_ms = now + 250;
+    }
+    int64_t remaining = drain->deadline_ms - now;
+    /* Bound a missed wakeup if a cancellation signal arrives just before poll. */
+    return remaining <= 0 ? 0 : remaining > 250 ? 250 : (int)remaining;
+}
+
 static int run_trace_backend(int cmd_idx, char **argv) {
     sigset_t chld_mask;
     sigemptyset(&chld_mask);
@@ -1791,7 +1860,7 @@ static int run_trace_backend(int cmd_idx, char **argv) {
     int status = 0;
     while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
     if (!WIFSTOPPED(status)) {
-        write_report();
+        if (!G.journal) write_report();
         return 125;
     }
 
@@ -1816,45 +1885,34 @@ static int run_trace_backend(int cmd_idx, char **argv) {
 
     int child_status = 0;
     bool main_exited = false;
-    bool sent_term = false;
-    bool sent_kill = false;
-    int64_t exit_time_ms = 0;
+    BackgroundDrain drain = {0};
     int sig_fd = -1;
 
+    int64_t cancel_at = 0;
     for (;;) {
-        int wflags = __WALL | (main_exited ? WNOHANG : 0);
+        /* A background command can trap TERM. Finish its report before
+         * the runner escalates to a hard kill of the supervisor group. */
+        if (G.journal && g_got_signal && !main_exited) {
+            if (!cancel_at) cancel_at = monotonic_ms() + 200;
+            if (monotonic_ms() >= cancel_at) pidlist_signal_all(&live_tids, SIGKILL);
+        }
+        int wflags = __WALL | ((main_exited || cancel_at) ? WNOHANG : 0);
         pid_t tid = waitpid(-1, &status, wflags);
         if (tid < 0) {
             if (errno == EINTR) continue;
             break; /* ECHILD: all tracees have exited */
         }
+        if (!tid && cancel_at && !main_exited) {
+            usleep(5000);
+            continue;
+        }
+        /* Busy tracees may continuously generate stops without an idle wait. */
+        int wait_ms = 0;
+        if (main_exited && (tid == 0 || WIFSTOPPED(status))) {
+            wait_ms = advance_background_drain(&drain, pid, &live_tids);
+            if (!wait_ms) break;
+        }
         if (tid == 0) {
-            /* main_exited is true and at least one background descendant is still alive */
-            int64_t drain_ms = g_got_signal ? 0 : 250;
-            int64_t term_grace_ms = g_got_signal ? 200 : 500;
-            int64_t kill_grace_ms = 250;
-            int64_t total_ms = drain_ms + term_grace_ms + kill_grace_ms;
-            int64_t elapsed = monotonic_ms() - exit_time_ms;
-
-            if (!sent_term && elapsed >= drain_ms) {
-                sent_term = true;
-                kill(-pid, SIGTERM);
-                pidlist_signal_all(&live_tids, SIGTERM);
-            }
-            if (!sent_kill && elapsed >= drain_ms + term_grace_ms) {
-                sent_kill = true;
-                kill(-pid, SIGKILL);
-                pidlist_signal_all(&live_tids, SIGKILL);
-            }
-            if (elapsed >= total_ms) {
-                break;
-            }
-
-            int64_t next_deadline = !sent_term
-                ? drain_ms
-                : (!sent_kill ? drain_ms + term_grace_ms : total_ms);
-            int wait_ms = (int)(next_deadline - elapsed);
-            if (wait_ms < 1) wait_ms = 1;
             if (sig_fd >= 0) {
                 struct pollfd spfd = { .fd = sig_fd, .events = POLLIN, .revents = 0 };
                 int pr = poll(&spfd, 1, wait_ms);
@@ -1874,7 +1932,7 @@ static int run_trace_backend(int cmd_idx, char **argv) {
             if (tid == pid) {
                 child_status = status;
                 main_exited = true;
-                exit_time_ms = monotonic_ms();
+                begin_background_drain(&drain);
                 if (sig_fd < 0) {
                     sig_fd = signalfd(-1, &chld_mask, SFD_NONBLOCK | SFD_CLOEXEC);
                     if (sig_fd >= 0) {
@@ -1925,7 +1983,7 @@ static int run_trace_backend(int cmd_idx, char **argv) {
         while (waitpid(pid, &child_status, 0) < 0 && errno == EINTR) {}
     }
     reap_adopted_children_bounded(100);
-    write_report();
+    if (!write_report() && G.journal) return 125;
     if (WIFEXITED(child_status)) return WEXITSTATUS(child_status);
     if (WIFSIGNALED(child_status)) return 128 + WTERMSIG(child_status);
     return 1;
@@ -1974,6 +2032,7 @@ static bool apply_env_file(const char *env_path) {
 }
 
 int main(int argc, char **argv) {
+    G.background_drain_ms = 3000;
     G.max_file_bytes = 32ULL * 1024ULL * 1024ULL;
     G.max_files = 5000ULL;
     G.max_bytes = 256ULL * 1024ULL * 1024ULL;
@@ -2000,10 +2059,17 @@ int main(int argc, char **argv) {
             G.blob_root = argv[++i];
         } else if (strcmp(argv[i], "--report") == 0 && i + 1 < argc) {
             G.report_path = argv[++i];
+        } else if (strcmp(argv[i], "--journal") == 0 && i + 1 < argc) {
+            G.journal_path = argv[++i];
         } else if (strcmp(argv[i], "--env-file") == 0 && i + 1 < argc) {
             G.env_file = argv[++i];
         } else if (strcmp(argv[i], "--cwd") == 0 && i + 1 < argc) {
             G.work_cwd = argv[++i];
+        } else if (strcmp(argv[i], "--background-drain-ms") == 0 && i + 1 < argc) {
+            char *end = NULL;
+            long ms = strtol(argv[++i], &end, 10);
+            if (end == argv[i] || *end || ms < 0 || ms > 60000) return 2;
+            G.background_drain_ms = (int)ms;
         } else if (strcmp(argv[i], "--max-file-bytes") == 0 && i + 1 < argc) {
             G.max_file_bytes = strtoull(argv[++i], NULL, 10);
         } else if (strcmp(argv[i], "--max-files") == 0 && i + 1 < argc) {
@@ -2032,6 +2098,13 @@ int main(int argc, char **argv) {
         return 2;
     }
 
+    if (G.journal_path) {
+        /* EXITKILL makes even a forced supervisor stop terminate its writers. */
+        if (strcmp(backend_pref, "trace") != 0 || G.has_drop_id) return 2;
+        int fd = open(G.journal_path, O_WRONLY | O_APPEND | O_CLOEXEC | O_NOFOLLOW);
+        if (fd < 0 || !(G.journal = fdopen(fd, "a"))) return 125;
+        journal_event("ready", "trace", NULL);
+    }
     mkdir_p(G.blob_root, 0700);
     add_ignore(G.blob_root);
     add_ignore(G.report_path);
@@ -2155,9 +2228,7 @@ int main(int argc, char **argv) {
 
     int child_status = 0;
     bool child_exited = false;
-    bool sent_term = false;
-    bool sent_kill = false;
-    int64_t exit_time_ms = 0;
+    BackgroundDrain drain = {0};
     struct pollfd pfds[2] = {
         { .fd = notif_fd, .events = POLLIN, .revents = 0 },
         { .fd = sig_fd, .events = POLLIN, .revents = 0 },
@@ -2171,34 +2242,18 @@ int main(int argc, char **argv) {
             if (w == pid && !child_exited) {
                 child_status = st;
                 child_exited = true;
-                exit_time_ms = monotonic_ms();
+                begin_background_drain(&drain);
             }
         }
         int nfds = (!child_exited && sig_fd >= 0) ? 2 : 1;
         int poll_timeout = (!child_exited && sig_fd >= 0) ? -1 : 25;
         if (child_exited) {
-            int64_t drain_ms = g_got_signal ? 0 : 250;
-            int64_t term_grace_ms = g_got_signal ? 200 : 500;
-            int64_t kill_grace_ms = 250;
-            int64_t total_ms = drain_ms + term_grace_ms + kill_grace_ms;
-            int64_t elapsed = monotonic_ms() - exit_time_ms;
-
-            if (!sent_term && elapsed >= drain_ms) {
-                sent_term = true;
-                kill(-pid, SIGTERM);
-            }
-            if (!sent_kill && elapsed >= drain_ms + term_grace_ms) {
-                sent_kill = true;
-                kill(-pid, SIGKILL);
-            }
-            if (elapsed >= total_ms) {
-                break;
-            }
-            int64_t next_deadline = !sent_term
-                ? drain_ms
-                : (!sent_kill ? drain_ms + term_grace_ms : total_ms);
-            poll_timeout = (int)(next_deadline - elapsed);
-            if (poll_timeout < 1) poll_timeout = 1;
+            /* With a zero drain, check for an already closed listener before
+             * reporting cleanup on an ordinary foreground-only command. */
+            if (!drain.sent_term && monotonic_ms() >= drain.deadline_ms &&
+                poll(pfds, 1, 0) > 0 && (pfds[0].revents & POLLHUP)) break;
+            poll_timeout = advance_background_drain(&drain, pid, NULL);
+            if (!poll_timeout) break;
         }
         pfds[0].revents = 0;
         pfds[1].revents = 0;
@@ -2215,8 +2270,8 @@ int main(int argc, char **argv) {
                 resp->id = req->id;
                 resp->flags = SECCOMP_USER_NOTIF_FLAG_CONTINUE;
                 ioctl(notif_fd, SECCOMP_IOCTL_NOTIF_SEND, resp);
-                if (child_exited && (sent_term || sent_kill) && req->pid > 0) {
-                    kill((pid_t)req->pid, sent_kill ? SIGKILL : SIGTERM);
+                if (child_exited && drain.sent_term && req->pid > 0) {
+                    kill((pid_t)req->pid, drain.sent_kill ? SIGKILL : SIGTERM);
                 }
             } else if (errno != EINTR && errno != ENOENT) {
                 break;
@@ -2232,7 +2287,7 @@ int main(int argc, char **argv) {
                 if (w == pid && !child_exited) {
                     child_status = st;
                     child_exited = true;
-                    exit_time_ms = monotonic_ms();
+                    begin_background_drain(&drain);
                 }
             }
         }

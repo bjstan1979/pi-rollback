@@ -85,6 +85,26 @@ Rollback never deletes later checkpoints; they remain on the original inactive b
 - Bash/PowerShell full-tree git snapshots (`PI_ROLLBACK_DEEP_TRACKING=1`) are disabled by default so turn submission never blocks on large or historical roots; plausibly destructive commands are still guarded per turn (see above).
 - Set `PI_ROLLBACK_DEEP_TRACKING=1` before starting Pi to opt into shell snapshots for cwd and roots inferred from the current command, plus next-turn checks for directly journaled files. Historical shell roots are never rescanned at turn boundaries. Inferred roots never include `/`, your home directory or its ancestors, or pseudo/system paths (`/dev`, `/proc`, `/sys`, `/run`, `/bin`, …), so `> /dev/null` no longer turns `/dev` into a snapshot root.
 
+### Background commands on Linux
+
+The `seccomp-cow` supervisor keeps tracking writes for up to **3 seconds after the main shell exits**. The call returns as soon as the process tree finishes. A foreground command can run longer. Its explicit timeout still covers the whole call, including this window.
+
+- For short parallel jobs whose exit status matters, use Bash `wait` before exiting. Writes during the extra time are still journaled.
+- For servers, watchers and other long jobs, use Pi's `bg_task` tool when available, for example `{"action":"spawn","command":"npm run dev"}`. Pass the foreground command without a trailing `&`. With the companion adapter, local writes join the session rollback journal.
+- If processes remain at the deadline, the supervisor starts cleanup and adds a warning to the tool output. A successful shell exit code only describes the shell. Check for partial work before retrying. On the WSL2 `trace` backend, even `nohup`, `setsid` and `disown` leave descendants under supervision.
+
+Set `PI_ROLLBACK_BACKGROUND_DRAIN_MS` in the environment or Pi's `settings.json` to an integer from `0` (immediate cleanup) through `60000`. The environment takes precedence. Invalid values fall back to the next source, then to `3000`. Reload the extension after changing settings and check `/rollback status` for the effective value.
+
+#### Local background rollback
+
+Use the companion [pi-better-background-tasks adapter](integrations/pi-better-background-tasks.patch) for the downstream 0.9.0 fork at `11f67a1` (included in WSL local.18-rollback). Apply the patch once to that package, load both extensions and check `/rollback status` for `bg_task: adapter ready`. Run `PI_BACKGROUND_TASKS_DIR=/path/to/pi-better-background-tasks npm run test:background` to exercise both extensions with isolated stores. Set `PI_RUNTIME_DIR` to test a specific Pi runtime.
+
+- With Linux seccomp tracking enabled, new local `bg_task` spawn/watch calls and their standalone tool equivalents run the original command under an independent, same-user trace monitor. The durable runner owns the task and logs. The monitor runs without setuid elevation, so avoid commands requiring sudo. The extension blocks monitored launches if the adapter or trace backend is unavailable.
+- The supervisor saves the first pre-image of each intercepted path before allowing the write. It flushes a private per-invocation journal under the session snapshot store and publishes a final report on exit. Watch polls reuse empty slots. Session entries link jobs to their originating branch without copying commands or environment variables. Snapshots use the existing content-addressed blobs and retention policy. A detached runner holds a separate lease.
+- At tool and checkpoint boundaries Pi imports file changes. A running task can span checkpoints. **Rollback stops monitored jobs on the current session branch**, including jobs already running at the target checkpoint, before applying changes. It verifies ownership and waits for final reports. Redo restores files only. Cancelled or failed commands may have written files and are tracked too.
+- Missing evidence, detected overlapping write conflicts or exceeded capture limits block restoration across the affected interval. Terminal gaps appear in the rollback history. Verify the workspace and save a new checkpoint to start a new interval. A live checkpoint samples files individually and cannot provide an atomic database snapshot.
+- Existing jobs launched before activation, SSH hosts, network services, other sessions, excluded paths and writes outside the monitor's syscall coverage remain outside this guarantee. The integration does not change HCOM sandbox mode. Run long commands directly in `bg_task`. Backgrounding a second time inside the command still triggers the shell-exit drain.
+
 ### HCOM sandbox
 
 Detected only when `HCOM_WORKER_SANDBOX` is `workspace` or `podman-workspace`; `off` remains normal mode.

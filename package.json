@@ -20,6 +20,7 @@
   },
   "files": [
     "index.ts",
+    "background.ts",
     "types.ts",
     "snapshot-store.ts",
     "workspace-roots.ts",
@@ -30,6 +31,7 @@
     "overlay.ts",
     "seccomp.ts",
     "native/pi-rb-cow.c",
+    "integrations/pi-better-background-tasks.patch",
     "README.md",
     "LICENSE"
   ],
@@ -41,7 +43,8 @@
   "scripts": {
     "test": "bun test ./index.test.ts ./prune.test.ts ./overlay.test.ts ./seccomp.test.ts",
     "typecheck": "tsc -p tsconfig.json",
-    "test:runtime": "node --test runtime.test.mjs"
+    "test:runtime": "node --test runtime.test.mjs",
+    "test:background": "node --test background.test.mjs"
   },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "*",

@@ -1,0 +1,253 @@
+diff --git a/src/output.ts b/src/output.ts
+index 9250646..552e614 100644
+--- a/src/output.ts
++++ b/src/output.ts
+@@ -505,6 +505,8 @@ function asInspection(inspection: MetaInspection | BackgroundTaskMeta | undefine
+ export function formatLaunch(meta: BackgroundTaskMeta, firstCheck?: FirstWatchCheck | FirstCheckPending): string {
+   const label = meta.name ? `${meta.name} (${meta.id})` : meta.id;
+   const remoteLines = [
++    ...(meta.rollbackToken ? ["Local files monitored by pi-rollback. No setuid elevation."]
++      : meta.ssh ? ["Remote writes are outside local rollback."] : []),
+     ...(meta.ssh ? [`Remote: ${meta.ssh.target}${meta.remote?.session ? ` mode=${meta.remote.session}` : ""}${meta.remote?.sessionName ? ` session=${meta.remote.sessionName}` : ""}.`] : []),
+     ...(meta.remote?.bootstrapMessage ? [`Remote setup: ${meta.remote.bootstrapMessage}`] : []),
+     ...(meta.remote?.warning ? [`Warning: ${meta.remote.warning}`] : []),
+diff --git a/src/process.ts b/src/process.ts
+index 03c017c..9199588 100644
+--- a/src/process.ts
++++ b/src/process.ts
+@@ -187,6 +187,7 @@ export function runCommandOnce(
+   spec: CommandSpec,
+   maxBufferBytes = 1024 * 1024,
+   timeoutMs?: number,
++  stopSignal?: AbortSignal,
+ ): Promise<CommandResult> {
+   validateCommandSpec(spec);
+   const startedAt = Date.now();
+@@ -217,6 +218,7 @@ export function runCommandOnce(
+     let escalation: NodeJS.Timeout | undefined;
+     let timeout: NodeJS.Timeout | undefined;
+     const onDeadline = (): void => {
++      if (escalation) return;
+       timedOut = true;
+       try {
+         signalGroup("SIGTERM");
+@@ -251,7 +253,9 @@ export function runCommandOnce(
+       timeout.unref();
+     };
+     armDeadline();
++    stopSignal?.addEventListener("abort", onDeadline, { once: true });
+     const settle = (): void => {
++      stopSignal?.removeEventListener("abort", onDeadline);
+       if (timeout) clearTimeout(timeout);
+       if (escalation) clearTimeout(escalation);
+     };
+diff --git a/src/runtime.ts b/src/runtime.ts
+index cdf6c51..f227f9a 100644
+--- a/src/runtime.ts
++++ b/src/runtime.ts
+@@ -1,3 +1,4 @@
++import { prepareRollback } from "./rollback.js";
+ import { existsSync, rmSync, statSync } from "node:fs";
+ import { observedTerminal, syncTerminalDeliveryRevision, terminalDeliveryRevision, terminalRevision } from "./terminal-observation.js";
+ import { acquireManagedTask, endpointForOrigin, managedTaskBinding, releaseManagedTask } from "./managed-continuation.js";
+@@ -122,6 +123,7 @@ const remoteSessionStarts = new Map<string, Promise<CommandResult>>();
+ /** Tasks whose stop in this instance is waiting on an in-flight tmux start, and kills the session itself. */
+ const remoteStopsAwaitingStart = new Set<string>();
+ const activePolls = new Set<string>();
++const protectedPolls = new Map<string, AbortController>();
+ const logRetentionTimers = new Map<string, ReturnType<typeof setInterval>>();
+ const handoffTimers = new Map<string, ReturnType<typeof setTimeout>>();
+ /**
+@@ -278,6 +280,7 @@ function spawnTask(
+   // Outside project = Write or Write & delete can change files outside the
+   // project: start an APFS local snapshot (macOS, background, never blocks).
+   const snapshot = !remoteTask && sandboxPlan.confined ? takeRecoverySnapshot(sandboxPlan.permissions) : undefined;
++  let rollbackToken: string | undefined;
+   let spawned: SpawnedProcess | undefined;
+   if (tmuxBacked) {
+     spawned = undefined;
+@@ -286,7 +289,9 @@ function spawnTask(
+   } else {
+     const runnerPath = runnerPathFor(id);
+     writeDurableRunner(runnerPath);
+-    spawned = spawnCommand(launchSpec, logPath, true, {
++    const monitored = prepareRollback(pi, id, callbackOrigin?.sessionId, "spawn", launchSpec);
++    rollbackToken = monitored.token;
++    spawned = spawnCommand(monitored.spec, logPath, true, {
+       taskId: id,
+       runnerPath,
+       exitPath: exitPathFor(id),
+@@ -308,6 +313,7 @@ function spawnTask(
+     id,
+     name: params.name,
+     kind: "process",
++    rollbackToken,
+     status: "running",
+     startedAt: now,
+     lastProgressAt: now,
+@@ -336,6 +342,11 @@ function spawnTask(
+     ...intent,
+   };
+   writeMeta(meta);
++  if (rollbackToken && meta.pid) {
++    pi.events.emit("pi-rollback:background-runner-v1", {
++      id, token: rollbackToken, sessionId: callbackOrigin?.sessionId, pid: meta.pid,
++    });
++  }
+   scheduleLogRetention(id);
+   if (!remoteTask) scheduleDurableExitPoll(pi, id, getActiveSession);
+   if (tmuxBacked && remoteTask) {
+@@ -613,6 +624,7 @@ function startWatchTask(
+     id,
+     name: params.name,
+     kind: "command_watch",
++    rollbackToken: remoteTask ? undefined : prepareRollback(pi, id, callbackOrigin?.sessionId, "watch", launchSpec).token,
+     status: "running",
+     startedAt: now,
+     lastProgressAt: now,
+@@ -932,6 +944,7 @@ async function stopTask(
+     return meta;
+   }
+ 
++  protectedPolls.get(id)?.abort();
+   meta.stopRequestedAt = Date.now();
+   writeMeta(meta);
+   clearWatchTimer(id);
+@@ -1091,9 +1104,21 @@ async function pollWatch(
+       return;
+     }
+     const timeoutMs = remainingDeadlineMs(meta.deadlineAt);
+-    const result = runOnce
+-      ? await runOnce(timeoutMs)
+-      : await runCommandOnce(commandSpecFromMeta(meta), undefined, timeoutMs);
++    let result: CommandResult;
++    if (runOnce) {
++      result = await runOnce(timeoutMs);
++    } else if (meta.rollbackToken) {
++      const poll = prepareRollback(pi, id, meta.callbackOrigin?.sessionId, "poll", commandSpecFromMeta(meta), meta.rollbackToken);
++      const controller = new AbortController();
++      protectedPolls.set(id, controller);
++      try {
++        result = await runCommandOnce(poll.spec, undefined, timeoutMs, controller.signal);
++      } finally {
++        protectedPolls.delete(id);
++      }
++    } else {
++      result = await runCommandOnce(commandSpecFromMeta(meta), undefined, timeoutMs);
++    }
+     checked = {
+       exitCode: result.exitCode, signal: result.signal, durationMs: Math.max(0, result.endedAt - result.startedAt),
+       ...(result.timedOut ? { timedOut: true } : {}), stdout: result.stdout, stderr: result.stderr,
+diff --git a/src/tools.ts b/src/tools.ts
+index d2ad55b..ced8551 100644
+--- a/src/tools.ts
++++ b/src/tools.ts
+@@ -1,3 +1,4 @@
++import { registerRollbackControl } from "./rollback.js";
+ import { Type } from "typebox";
+ import { commitTerminalReturn, stageTerminalReturn, syncTerminalDeliveryRevision, terminalDeliveryRevision } from "./terminal-observation.js";
+ import { bindManagedOrigin, managedTaskBinding, releaseManagedTask } from "./managed-continuation.js";
+@@ -209,6 +210,7 @@ export function registerTools(pi: ExtensionAPI, runtime: BackgroundTaskRuntime =
+   const refreshBackgroundTasksNavigator = refreshNavigator;
+   let activeSession: BackgroundTaskCallbackOrigin | undefined;
+   const getActiveSession = () => activeSession;
++  registerRollbackControl(pi, (id) => runtime.stopTask(pi, id, getActiveSession));
+ 
+   pi.on("session_start", async (_event, ctx) => {
+     setCallbackBatchContext(pi, ctx);
+diff --git a/src/types.ts b/src/types.ts
+index 65e841d..017e177 100644
+--- a/src/types.ts
++++ b/src/types.ts
+@@ -88,6 +88,8 @@ export interface BackgroundTaskRecoveryOwner {
+ }
+ 
+ export interface BackgroundTaskMeta {
++  /** Opaque correlation id. The rollback provider owns journal paths and launch policy. */
++  rollbackToken?: string;
+   id: string;
+   name?: string;
+   kind: BackgroundTaskKind;
+diff --git a/src/rollback.ts b/src/rollback.ts
+new file mode 100644
+index 0000000..43113b8
+--- /dev/null
++++ b/src/rollback.ts
+@@ -0,0 +1,77 @@
++import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
++import { commandExecution, validateCommandSpec } from "./process.js";
++import { readProcessStartToken } from "./process-identity.js";
++import { readMeta } from "./registry.js";
++import type { BackgroundTaskMeta, CommandSpec } from "./types.js";
++
++interface LaunchRequest {
++  id: string;
++  sessionId?: string;
++  phase: "spawn" | "watch" | "poll";
++  token?: string;
++  prefix?: string[];
++  error?: string;
++}
++
++/** The optional provider supplies an argv prefix, never a shell fragment.
++ * Wrap the actual sandboxed command inside the durable runner. Never save
++ * a provider's executable or arguments in resumable watch metadata. */
++export function prepareRollback(
++  pi: ExtensionAPI, id: string, sessionId: string | undefined, phase: LaunchRequest["phase"],
++  spec: CommandSpec, token?: string,
++): { spec: CommandSpec; token?: string } {
++  validateCommandSpec(spec);
++  const request: LaunchRequest = { id, sessionId, phase, token };
++  pi.events?.emit?.("pi-rollback:background-v1", request);
++  if (request.error) throw new Error(request.error);
++  if (!request.token) return { spec };
++  if (phase === "watch") return { spec, token: request.token };
++  if (!request.prefix?.length) throw new Error("Background rollback monitor unavailable. Refusing untracked execution.");
++  const { execPath, execArgs } = commandExecution(spec);
++  return {
++    token: request.token,
++    spec: { shell: false, cwd: spec.cwd, env: spec.env, argv: [...request.prefix, execPath, ...execArgs] },
++  };
++}
++
++interface Control {
++  op: "probe" | "status" | "stop";
++  id: string;
++  token: string;
++  sessionId: string;
++  available?: boolean;
++  running?: boolean;
++  stopped?: Promise<void>;
++  error?: string;
++}
++
++export function registerRollbackControl(
++  pi: ExtensionAPI, stop: (id: string) => Promise<BackgroundTaskMeta | undefined>,
++): void {
++  pi.events?.on?.("pi-rollback:background-control-v1", (data) => {
++    const req = data as Control;
++    if (!req || req.available) return;
++    req.available = true;
++    if (req.op === "probe") return;
++    try {
++      if (!/^bg_[a-z0-9_]+$/.test(req.id)) throw new Error("Invalid task id");
++      const meta = readMeta(req.id);
++      if (!meta) return; // Terminal records can be dismissed independently.
++      if (!req.token || meta.rollbackToken !== req.token || !req.sessionId ||
++          meta.callbackOrigin?.sessionId !== req.sessionId || meta.ssh || meta.remote) {
++        throw new Error("Background task ownership mismatch");
++      }
++      req.running = meta.status === "running";
++      if (!req.running || req.op !== "stop") return;
++      if (meta.kind === "process" && (!meta.pid || meta.pgid !== meta.pid ||
++          !meta.pidStartTime || readProcessStartToken(meta.pid) !== meta.pidStartTime)) {
++        throw new Error("Cannot verify background runner identity");
++      }
++      req.stopped = stop(req.id).then((result) => {
++        if (!result || result.status === "running") throw new Error(result?.stopError ?? "Task did not stop");
++      });
++    } catch (error) {
++      req.error = String(error);
++    }
++  });
++}

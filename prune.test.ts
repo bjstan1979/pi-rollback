@@ -587,3 +587,23 @@ test("pruneSnapshots protects manifestBlob and all inner file blobs referenced i
   assert.equal(existsSync(blobFile(expiredManifest)), false, "unreferenced expired manifest should be pruned");
   assert.equal(existsSync(blobFile(orphanInner)), false, "unreferenced expired inner blob should be pruned");
 });
+
+test("a detached background journal protects old pre-images until the session store expires", () => {
+  const layoutRoot = root();
+  const now = 1_800_000_000_000;
+  const candidate = "sessions/" + "b".repeat(24);
+  const dir = join(layoutRoot, candidate, "background", "task");
+  mkdirSync(dir, { recursive: true });
+  const digest = storeBlob(Buffer.from("background pre-image"), join(layoutRoot, "blobs"));
+  const blob = join(layoutRoot, "blobs", digest.slice(0, 2), digest.slice(2));
+  const old = (now - 10 * DAY) / 1000;
+  utimesSync(blob, old, old);
+  writeFileSync(join(dir, "0.jsonl"), JSON.stringify({ before: { kind: "file", blob: digest } }) + "\n");
+  const report = pruneSnapshots({
+    layoutRoot, currentCandidate: candidate, mode: "normal",
+    config: { enabled: true, retentionMs: DAY, maxBytes: 1, intervalMs: 0, migrationGraceMs: 0 },
+    dependencies: { now: () => now },
+  });
+  assert.deepEqual(report.errors, []);
+  assert.equal(existsSync(blob), true);
+});

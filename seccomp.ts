@@ -47,6 +47,7 @@ import { DEFAULT_MAX_OVERLAY_BYTES, DEFAULT_MAX_OVERLAY_FILES, type OverlayFileC
 import type { RollbackGapRecord } from "./types.js";
 
 export const DEFAULT_MAX_FILE_BYTES = 32 * 1024 * 1024; // 32 MiB per file
+export const DEFAULT_BACKGROUND_DRAIN_MS = 3_000;
 
 const SAFE_SUDO_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 const ASYNC_YIELD_BATCH = 32;
@@ -78,6 +79,7 @@ export interface SeccompGapInfo {
 
 export interface SeccompExecOptions {
   onData: (data: Buffer) => void;
+  backgroundDrainMs?: number;
   signal?: AbortSignal;
   timeout?: number;
   env?: NodeJS.ProcessEnv;
@@ -94,6 +96,7 @@ export interface SeccompExecOptions {
 
 export interface SeccompExecResult {
   exitCode: number | null;
+  backgroundCleanup?: boolean;
   aborted: boolean;
   timedOut: boolean;
   changes: OverlayFileChange[];
@@ -112,6 +115,7 @@ interface RawCowReportEntry {
 
 interface RawCowReport {
   version: number;
+  backgroundCleanup?: boolean;
   entries?: RawCowReportEntry[];
   createdDirs?: string[];
   gaps?: Array<{ reason?: string; detail?: string }>;
@@ -171,6 +175,20 @@ export function parseSeccompEnabled(
   const fromSettings = parseBoolFlag(settings.PI_ROLLBACK_SECCOMP_BASH);
   if (fromSettings !== undefined) return fromSettings;
   return process.platform === "linux";
+}
+
+function validDrainMs(raw: unknown): number | undefined {
+  const value = parseNonNegativeInt(raw);
+  return value !== undefined && value <= 60_000 ? value : undefined;
+}
+
+export function parseBackgroundDrainMs(
+  settingsPath: string,
+  env: NodeJS.ProcessEnv = process.env,
+): number {
+  return validDrainMs(env.PI_ROLLBACK_BACKGROUND_DRAIN_MS)
+    ?? validDrainMs(readSettingsRecord(settingsPath).PI_ROLLBACK_BACKGROUND_DRAIN_MS)
+    ?? DEFAULT_BACKGROUND_DRAIN_MS;
 }
 
 export function parseMaxFileBytes(
@@ -529,6 +547,7 @@ export async function execWithSeccompCow(
 
   const cowArgs: string[] = [
     "--backend", probe.backend ?? "auto",
+    "--background-drain-ms", String(validDrainMs(options.backgroundDrainMs) ?? DEFAULT_BACKGROUND_DRAIN_MS),
     "--blob-root", blobRoot,
     "--report", reportPath,
     "--max-file-bytes", String(maxFileBytes),
@@ -644,6 +663,7 @@ export async function execWithSeccompCow(
       exitCode,
       aborted,
       timedOut,
+      backgroundCleanup: report?.backgroundCleanup === true,
       ...finalized,
     };
   } finally {
