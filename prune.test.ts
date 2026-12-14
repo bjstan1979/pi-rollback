@@ -28,11 +28,13 @@ import {
   type ProcessLiveness,
 } from "./prune.js";
 import { storeBatchManifest, storeBlob } from "./journal.js";
+import { packReadBlobSync, packVerifyBlobSync, readPackIndexDigestCount, shutdownAllDaemonsSync } from "./native-store.js";
 
 const DAY = 24 * 60 * 60 * 1_000;
 const cleanup: string[] = [];
 
 afterEach(() => {
+  shutdownAllDaemonsSync();
   for (const path of cleanup.splice(0)) rmSync(path, { recursive: true, force: true });
 });
 
@@ -464,7 +466,7 @@ test("assertSafeLayoutRoot rejects dangling symlinks at target and ancestor", ()
   assert.throws(() => assertSafeLayoutRoot(join(workspace, ".pi", ".rollback-snapshots"), workspace), /symbolic-link rollback layout ancestor/);
 });
 
-test("pruneSnapshots garbage-collects expired and over-cap blobs while protecting active, recent-session, and in-flight blobs", () => {
+test("pruneSnapshots compacts unreferenced Packfile v2 blobs while protecting active and recent-session blobs", () => {
   const dir = root();
   const layoutRoot = join(dir, "rollback-snapshots");
   const blobRoot = join(layoutRoot, "blobs");
@@ -472,30 +474,14 @@ test("pruneSnapshots garbage-collects expired and over-cap blobs while protectin
   mkdirSync(sessionsDir, { recursive: true });
 
   const now = 1_800_000_000_000;
-  const oldSec = (now - 10 * DAY) / 1000;
-  const midSec = (now - 2 * DAY) / 1000;
   const freshSec = (now - 5 * 60 * 1000) / 1000;
 
   const expiredDigest = storeBlob(Buffer.from("expired-blob-payload"), blobRoot);
   const protectedActiveDigest = storeBlob(Buffer.from("active-session-old-blob"), blobRoot);
   const recentSessionDigest = storeBlob(Buffer.from("recent-session-reused-old-blob"), blobRoot);
   const overCapOldDigest = storeBlob(Buffer.from("x".repeat(4000)), blobRoot);
-  const inflightDigest = storeBlob(Buffer.from("y".repeat(4000)), blobRoot);
 
-  const blobFile = (d: string) => join(blobRoot, d.slice(0, 2), d.slice(2));
-  utimesSync(blobFile(expiredDigest), oldSec, oldSec);
-  utimesSync(blobFile(protectedActiveDigest), oldSec, oldSec);
-  utimesSync(blobFile(recentSessionDigest), oldSec, oldSec);
-  utimesSync(blobFile(overCapOldDigest), midSec, midSec);
-  utimesSync(blobFile(inflightDigest), freshSec, freshSec);
-
-  // Stale temp blob older than 1 hour should be swept
-  const staleTemp = join(blobRoot, "00", ".blob-99999-stale");
-  mkdirSync(join(blobRoot, "00"), { recursive: true });
-  writeFileSync(staleTemp, "partial");
-  utimesSync(staleTemp, midSec, midSec);
-
-  // Recent session referencing recentSessionDigest protects it even though blob mtime is 10d old
+  // Recent session referencing recentSessionDigest protects it
   const recentSess = join(sessionsDir, "2026-12-07_recent-1.jsonl");
   writeFileSync(recentSess, `${JSON.stringify({ type: "custom", customType: "pi-rollback-mutation", data: { before: { kind: "file", blob: recentSessionDigest } } })}\n`);
   utimesSync(recentSess, freshSec, freshSec);
@@ -511,28 +497,24 @@ test("pruneSnapshots garbage-collects expired and over-cap blobs while protectin
   });
 
   assert.deepEqual(report.errors, []);
-  assert.equal(existsSync(blobFile(expiredDigest)), false, "expired unprotected blob removed");
-  assert.equal(existsSync(staleTemp), false, "stale .blob-* temp swept");
-  assert.equal(existsSync(blobFile(overCapOldDigest)), false, "over-cap unprotected blob >1h old evicted");
-  assert.equal(existsSync(blobFile(protectedActiveDigest)), true, "active session blob preserved");
-  assert.equal(existsSync(blobFile(recentSessionDigest)), true, "recent session referenced blob preserved");
-  assert.equal(existsSync(blobFile(inflightDigest)), true, "in-flight (<1h) blob preserved even over cap");
-  assert.equal(report.blobsRemoved, 3);
-  assert.ok((report.blobBytesRemoved ?? 0) >= 4000);
+  assert.throws(() => packVerifyBlobSync(blobRoot, expiredDigest), /Corrupt or missing/);
+  assert.throws(() => packVerifyBlobSync(blobRoot, overCapOldDigest), /Corrupt or missing/);
+  assert.equal(packReadBlobSync(blobRoot, protectedActiveDigest).toString(), "active-session-old-blob");
+  assert.equal(packReadBlobSync(blobRoot, recentSessionDigest).toString(), "recent-session-reused-old-blob");
+  assert.equal(report.blobsRemoved, 2);
 });
 
-test("storeBlob refreshes mtime when reusing an existing blob older than 1 hour", () => {
+test("storeBlob deduplicates identical payloads in Packfile v2 without extra pack bytes", () => {
   const dir = root();
   const payload = Buffer.from("shared-empty-or-common-file");
   const digest = storeBlob(payload, dir);
-  const path = join(dir, digest.slice(0, 2), digest.slice(2));
-  const twoDaysAgo = (Date.now() - 2 * DAY) / 1000;
-  utimesSync(path, twoDaysAgo, twoDaysAgo);
+  const count1 = readPackIndexDigestCount(dir);
+  const pack1Size = lstatSync(join(dir, "packs", "pack-000001.dat")).size;
 
   const reused = storeBlob(payload, dir);
   assert.equal(reused, digest);
-  const st = lstatSync(path);
-  assert.ok(Date.now() - st.mtimeMs < 60_000, "reused blob mtime should be refreshed");
+  assert.equal(readPackIndexDigestCount(dir), count1);
+  assert.equal(lstatSync(join(dir, "packs", "pack-000001.dat")).size, pack1Size);
 });
 
 test("pruneSnapshots protects manifestBlob and all inner file blobs referenced inside recent sessions", () => {
@@ -543,7 +525,6 @@ test("pruneSnapshots protects manifestBlob and all inner file blobs referenced i
   mkdirSync(sessionsDir, { recursive: true });
 
   const now = 1_800_000_000_000;
-  const oldSec = (now - 10 * DAY) / 1000;
   const freshSec = (now - 5 * 60 * 1000) / 1000;
 
   const innerBefore = storeBlob(Buffer.from("inner-before-payload"), blobRoot);
@@ -557,11 +538,6 @@ test("pruneSnapshots protects manifestBlob and all inner file blobs referenced i
     [{ path: "/tmp/b.txt", before: { kind: "file", blob: orphanInner, mode: 0o644 }, after: { kind: "missing" } }],
     blobRoot,
   );
-
-  const blobFile = (d: string) => join(blobRoot, d.slice(0, 2), d.slice(2));
-  for (const d of [innerBefore, innerAfter, orphanInner, manifestDigest, expiredManifest]) {
-    utimesSync(blobFile(d), oldSec, oldSec);
-  }
 
   // Recent session references ONLY manifestDigest (not innerBefore/innerAfter directly)
   const recentSess = join(sessionsDir, "2026-12-08_batch-1.jsonl");
@@ -581,11 +557,11 @@ test("pruneSnapshots protects manifestBlob and all inner file blobs referenced i
   });
 
   assert.deepEqual(report.errors, []);
-  assert.equal(existsSync(blobFile(manifestDigest)), true, "manifest blob must be preserved");
-  assert.equal(existsSync(blobFile(innerBefore)), true, "inner before blob must be preserved via manifest expansion");
-  assert.equal(existsSync(blobFile(innerAfter)), true, "inner after blob must be preserved via manifest expansion");
-  assert.equal(existsSync(blobFile(expiredManifest)), false, "unreferenced expired manifest should be pruned");
-  assert.equal(existsSync(blobFile(orphanInner)), false, "unreferenced expired inner blob should be pruned");
+  packVerifyBlobSync(blobRoot, manifestDigest);
+  assert.equal(packReadBlobSync(blobRoot, innerBefore).toString(), "inner-before-payload");
+  assert.equal(packReadBlobSync(blobRoot, innerAfter).toString(), "inner-after-payload");
+  assert.throws(() => packVerifyBlobSync(blobRoot, expiredManifest), /Corrupt or missing/);
+  assert.throws(() => packVerifyBlobSync(blobRoot, orphanInner), /Corrupt or missing/);
 });
 
 test("a detached background journal protects old pre-images until the session store expires", () => {
@@ -594,10 +570,9 @@ test("a detached background journal protects old pre-images until the session st
   const candidate = "sessions/" + "b".repeat(24);
   const dir = join(layoutRoot, candidate, "background", "task");
   mkdirSync(dir, { recursive: true });
-  const digest = storeBlob(Buffer.from("background pre-image"), join(layoutRoot, "blobs"));
-  const blob = join(layoutRoot, "blobs", digest.slice(0, 2), digest.slice(2));
-  const old = (now - 10 * DAY) / 1000;
-  utimesSync(blob, old, old);
+  const blobRoot = join(layoutRoot, "blobs");
+  const digest = storeBlob(Buffer.from("background pre-image"), blobRoot);
+  const decoy = storeBlob(Buffer.from("unreferenced-decoy-blob-for-compaction"), blobRoot);
   writeFileSync(join(dir, "0.jsonl"), JSON.stringify({ before: { kind: "file", blob: digest } }) + "\n");
   const report = pruneSnapshots({
     layoutRoot, currentCandidate: candidate, mode: "normal",
@@ -605,5 +580,6 @@ test("a detached background journal protects old pre-images until the session st
     dependencies: { now: () => now },
   });
   assert.deepEqual(report.errors, []);
-  assert.equal(existsSync(blob), true);
+  assert.equal(packReadBlobSync(blobRoot, digest).toString(), "background pre-image");
+  assert.throws(() => packVerifyBlobSync(blobRoot, decoy), /Corrupt or missing/);
 });

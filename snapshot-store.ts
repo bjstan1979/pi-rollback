@@ -22,10 +22,6 @@ export function sessionStore(sessionId: string, layoutRoot = defaultSnapshotRoot
   return join(layoutRoot, "sessions", safeHash(sessionId));
 }
 
-export function sandboxStore(cwd: string, sessionId: string): string {
-  return join(cwd, ".pi", ".rollback-snapshots", safeHash(sessionId));
-}
-
 export function withStoreLock<T>(storeBase: string, fn: () => Promise<T>): Promise<T> {
   const prev = storeQueues.get(storeBase) ?? Promise.resolve();
   let release: () => void;
@@ -108,13 +104,20 @@ function excludeNestedStore(root: string, gitDir: string, extraStores: readonly 
   writeFileSync(join(gitDir, "info", "exclude"), `${unique.join("\n")}\n`, { mode: 0o600 });
 }
 
-async function stageSnapshot(pi: ExtensionAPI, cwd: string, gitDir: string): Promise<void> {
+async function stageSnapshot(pi: ExtensionAPI, cwd: string, gitDir: string, extraStores: readonly string[] = []): Promise<void> {
   // Only reached while holding both in-process store queue and cross-process .snapshot-lock,
   // so any pre-existing index.lock belonged to an exited/crashed holder.
   try {
     rmSync(join(gitDir, "index.lock"), { force: true });
   } catch {}
-  await git(pi, cwd, ["--git-dir", gitDir, "read-tree", "--empty"]);
+  // Preserve .git/index stat cache across captures, but reset if a dirty pre-existing
+  // index already tracked reserved rollback-store paths.
+  try {
+    const existing = await git(pi, cwd, ["--git-dir", gitDir, "ls-files", "-z"], false);
+    if (existing) validateStagedPaths(existing, cwd, gitDir, extraStores);
+  } catch {
+    await git(pi, cwd, ["--git-dir", gitDir, "read-tree", "--empty"]);
+  }
   const result = await pi.exec("git", ["--git-dir", gitDir, "--work-tree", cwd, "add", "--all", "--ignore-errors", "--", "."], { cwd, timeout: 30_000 });
   if (result.code !== 0 && result.code !== 1) throw new Error(result.stderr.trim() || "git add failed");
 }
@@ -135,7 +138,7 @@ async function captureUnlocked(
   const gitDir = snapshotDir(cwd, storeBase);
   await ensureGitStoreInitialized(pi, cwd, gitDir);
   excludeNestedStore(cwd, gitDir, extraStores);
-  await stageSnapshot(pi, cwd, gitDir);
+  await stageSnapshot(pi, cwd, gitDir, extraStores);
   validateStagedPaths(await git(pi, cwd, ["--git-dir", gitDir, "--work-tree", cwd, "ls-files", "-z"], false), cwd, gitDir, extraStores);
   const tree = await git(pi, cwd, ["--git-dir", gitDir, "write-tree"]);
   await git(pi, cwd, ["--git-dir", gitDir, "update-ref", `refs/pi-rollback/trees/${tree}`, tree]);

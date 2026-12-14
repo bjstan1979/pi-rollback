@@ -17,9 +17,11 @@ import {
   probeSeccompSupport,
 } from "./seccomp.js";
 import { removeEmptyDirSafe, restoreFileState, storeBlob } from "./journal.js";
+import { shutdownAllDaemonsSync } from "./native-store.js";
 
 const cleanup: string[] = [];
 afterEach(() => {
+  shutdownAllDaemonsSync();
   while (cleanup.length) {
     const dir = cleanup.pop()!;
     try { rmSync(dir, { recursive: true, force: true }); } catch {}
@@ -244,16 +246,18 @@ test("execWithSeccompCow captures cross-directory writes, dir rename, symlinks, 
     const uid = process.getuid?.();
     const gid = process.getgid?.();
     if (uid !== undefined && gid !== undefined && existingChange?.before.kind === "file") {
-      const digest = existingChange.before.blob;
       const rootStat = lstatSync(privBlobs);
-      const shardStat = lstatSync(join(privBlobs, digest.slice(0, 2)));
-      const bstat = lstatSync(join(privBlobs, digest.slice(0, 2), digest.slice(2)));
+      const packsStat = lstatSync(join(privBlobs, "packs"));
+      const idxStat = lstatSync(join(privBlobs, "packs", "index.log"));
+      const packStat = lstatSync(join(privBlobs, "packs", "pack-000001.dat"));
       assert.equal(rootStat.uid, uid, "blobRoot created in privileged mode must be owned by real user");
       assert.equal(rootStat.gid, gid, "blobRoot created in privileged mode must match real gid");
-      assert.equal(shardStat.uid, uid, "shard_dir created in privileged mode must be owned by real user");
-      assert.equal(shardStat.gid, gid, "shard_dir created in privileged mode must match real gid");
-      assert.equal(bstat.uid, uid, "before blob created by root pi-rb-cow must be owned by real user");
-      assert.equal(bstat.gid, gid, "before blob created by root pi-rb-cow must match real gid");
+      assert.equal(packsStat.uid, uid, "packs dir created in privileged mode must be owned by real user");
+      assert.equal(packsStat.gid, gid, "packs dir created in privileged mode must match real gid");
+      assert.equal(idxStat.uid, uid, "pack index created by root pi-rb-cow must be owned by real user");
+      assert.equal(idxStat.gid, gid, "pack index created by root pi-rb-cow must match real gid");
+      assert.equal(packStat.uid, uid, "pack data created by root pi-rb-cow must be owned by real user");
+      assert.equal(packStat.gid, gid, "pack data created by root pi-rb-cow must match real gid");
     }
   }
 });

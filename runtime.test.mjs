@@ -540,11 +540,10 @@ test("journal: mutation paths, destructive detection, and shell hints stay conse
 	await writeFile(join(work, "src", "x.ts"), "x");
 	const cwd = await (await import("node:fs/promises")).realpath(work);
 
-	assert.deepEqual(journal.mutationPaths("write", { path: "src/x.ts" }, cwd, false), [join(cwd, "src", "x.ts")]);
-	assert.deepEqual(journal.mutationPaths("ts_morph", { filePath: "src/x.ts" }, cwd, false), [join(cwd, "src", "x.ts")]);
-	assert.deepEqual(journal.mutationPaths("read", { path: "src/x.ts" }, cwd, false), [], "read-only tools never journal");
-	assert.deepEqual(journal.mutationPaths("write", { path: "/etc/passwd" }, cwd, true), [], "sandbox mode drops external paths");
-	assert.deepEqual(journal.mutationPaths("write", { path: "/etc/passwd" }, cwd, false), ["/etc/passwd"]);
+	assert.deepEqual(journal.mutationPaths("write", { path: "src/x.ts" }, cwd), [join(cwd, "src", "x.ts")]);
+	assert.deepEqual(journal.mutationPaths("ts_morph", { filePath: "src/x.ts" }, cwd), [join(cwd, "src", "x.ts")]);
+	assert.deepEqual(journal.mutationPaths("read", { path: "src/x.ts" }, cwd), [], "read-only tools never journal");
+	assert.deepEqual(journal.mutationPaths("write", { path: "/etc/passwd" }, cwd), ["/etc/passwd"]);
 
 	for (const command of [
 		"rm -rf build",
@@ -665,45 +664,6 @@ test("OverlayFS bash tool captures opaque mutations in unwhitelisted $HOME subtr
 	assert.equal(await readFile(join(subDir, "item.txt"), "utf8"), "cached\n");
 });
 
-
-test("sandbox redo checks workspace guard and restores pre-redo state when cancelled", async (t) => {
-	const harness = await loadRollback(t, { deepTracking: false, overlayBash: false });
-	const { work } = harness;
-	const target = join(work, "app.txt");
-	await writeFile(target, "v1\n");
-
-	const prevMode = process.env.HCOM_WORKER_SANDBOX;
-	process.env.HCOM_WORKER_SANDBOX = "workspace";
-	t.after(() => {
-		if (prevMode === undefined) delete process.env.HCOM_WORKER_SANDBOX;
-		else process.env.HCOM_WORKER_SANDBOX = prevMode;
-	});
-
-	const sb = await loadRollback(t, { work });
-	await sb.beginTurn(0);
-	await sb.runTool("checkpoint", { label: "sb-base" });
-	await sb.emit("turn_end", { turnIndex: 0 });
-	await sb.beginTurn(1);
-	await writeFile(target, "v2\n");
-	await sb.emit("turn_end", { turnIndex: 1 });
-
-	await sb.runCommand("rollback", "sb-base");
-	assert.equal(await readFile(target, "utf8"), "v1\n");
-
-	// Cancelling redo must restore `v1\n` instead of leaving `v2\n` behind.
-	const cancelCtx = sb.ctxFor();
-	cancelCtx.navigateTree = async (entryId) => {
-		sb.navigations.push({ entryId });
-		return { cancelled: true };
-	};
-	await sb.extension.commands.get("redo").handler("", cancelCtx);
-	assert.equal(await readFile(target, "utf8"), "v1\n");
-	assert.match(sb.notifications.at(-1)?.message ?? "", /Redo cancelled/);
-
-	// Succeeds cleanly when not cancelled and workspace unchanged.
-	await sb.runCommand("redo", "");
-	assert.equal(await readFile(target, "utf8"), "v2\n");
-});
 
 test("/rollback disable, status, and enable work through the real extension loader", async (t) => {
 	const h = await loadRollback(t, { deepTracking: false, overlayBash: true });

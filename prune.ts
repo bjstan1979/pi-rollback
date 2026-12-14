@@ -12,6 +12,7 @@ import {
 } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { isWithin, writeAtomicFile } from "./journal.js";
+import { packGcCompactSync, packReadBlobSync } from "./native-store.js";
 
 const HASH = /^[0-9a-f]{24}$/;
 const TOKEN = /^[0-9a-f]{32}$/;
@@ -710,12 +711,9 @@ function sameActivity(a: ActivityRecord, b: ActivityRecord): boolean {
   return a.lastUsedAt === b.lastUsedAt && a.discoveredAt === b.discoveredAt;
 }
 
-const BLOB_SHARD_RE = /^[0-9a-f]{2}$/;
-const BLOB_REST_RE = /^[0-9a-f]{62}$/;
 const BLOB_JSON_RE = /"blob"\s*:\s*"([0-9a-f]{64})"/g;
 const MANIFEST_BLOB_JSON_RE = /"manifestBlob"\s*:\s*"([0-9a-f]{64})"/g;
 const SESSION_ID_FILE_RE = /_([0-9a-fA-F-]+)\.jsonl$/;
-const BLOB_INFLIGHT_GRACE_MS = 60 * 60 * 1_000;
 
 function sessionCandidateHash(sessionId: string): string {
   return `sessions/${createHash("sha256").update(sessionId).digest("hex").slice(0, 24)}`;
@@ -773,13 +771,12 @@ function expandManifestProtectedBlobs(
   protectedBlobs: Set<string>,
 ): void {
   for (const digest of manifestBlobs) {
-    const manifestPath = join(blobRoot, digest.slice(0, 2), digest.slice(2));
-    const st = tryLstat(manifestPath);
-    if (!st) continue;
-    if (!st.isFile() || st.isSymbolicLink()) {
-      throw new Error(`Unsafe rollback manifest blob: ${manifestPath}`);
+    let text: string;
+    try {
+      text = packReadBlobSync(blobRoot, digest).toString("utf8");
+    } catch {
+      continue;
     }
-    const text = readFileSync(manifestPath, "utf8");
     BLOB_JSON_RE.lastIndex = 0;
     let match: RegExpExecArray | null;
     while ((match = BLOB_JSON_RE.exec(text)) !== null) {
@@ -804,6 +801,7 @@ function pruneBlobs(
     return;
   }
   assertSafeLayoutRoot(blobRoot);
+  if (!existsSync(join(blobRoot, "packs", "index.log"))) return;
 
   const protectedBlobs = new Set<string>(options.protectedBlobs ?? []);
   const manifestBlobs = new Set<string>();
@@ -829,87 +827,18 @@ function pruneBlobs(
     return;
   }
 
-  interface BlobEntry {
-    digest: string;
-    path: string;
-    bytes: number;
-    mtimeMs: number;
-  }
-  const blobs: BlobEntry[] = [];
-  let blobsRemoved = 0;
-  let blobBytesRemoved = 0;
-  let totalBlobBytes = 0;
-
-  for (const shard of readdirSync(blobRoot, { withFileTypes: true })) {
-    if (!shard.isDirectory() || shard.isSymbolicLink() || !BLOB_SHARD_RE.test(shard.name)) continue;
-    const shardDir = join(blobRoot, shard.name);
-    for (const file of readdirSync(shardDir, { withFileTypes: true })) {
-      if (!file.isFile() || file.isSymbolicLink()) continue;
-      const full = join(shardDir, file.name);
-      const st = tryLstat(full);
-      if (!st || !st.isFile() || st.isSymbolicLink()) continue;
-      if (file.name.startsWith(".blob-")) {
-        if (now - st.mtimeMs > BLOB_INFLIGHT_GRACE_MS) {
-          try {
-            unlinkSync(full);
-            blobsRemoved += 1;
-            blobBytesRemoved += st.size;
-          } catch {}
-        }
-        continue;
-      }
-      if (!BLOB_REST_RE.test(file.name)) continue;
-      blobs.push({ digest: `${shard.name}${file.name}`, path: full, bytes: st.size, mtimeMs: st.mtimeMs });
-      totalBlobBytes += st.size;
-    }
+  const minWasteRatio = options.config.maxBytes > 0 && report.remainingBytes < options.config.maxBytes ? 0.01 : 0.25;
+  const gc = packGcCompactSync(blobRoot, [...protectedBlobs], minWasteRatio);
+  if (!gc.ok) {
+    report.errors.push(`Packfile GC failed: ${gc.error ?? "unknown error"}`);
+    return;
   }
 
-  const remaining: BlobEntry[] = [];
-  for (const blob of blobs) {
-    if (!protectedBlobs.has(blob.digest) && blob.mtimeMs + options.config.retentionMs <= now) {
-      try {
-        unlinkSync(blob.path);
-        blobsRemoved += 1;
-        blobBytesRemoved += blob.bytes;
-        totalBlobBytes -= blob.bytes;
-        continue;
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-          totalBlobBytes -= blob.bytes;
-          continue;
-        }
-        report.errors.push(`Could not remove expired rollback blob ${blob.path}: ${String(error)}`);
-      }
-    }
-    remaining.push(blob);
-  }
-
-  if (options.config.maxBytes > 0 && report.remainingBytes + totalBlobBytes > options.config.maxBytes) {
-    const evictable = remaining
-      .filter((blob) => !protectedBlobs.has(blob.digest) && now - blob.mtimeMs > BLOB_INFLIGHT_GRACE_MS)
-      .sort((a, b) => a.mtimeMs - b.mtimeMs || a.digest.localeCompare(b.digest));
-    for (const blob of evictable) {
-      if (report.remainingBytes + totalBlobBytes <= options.config.maxBytes) break;
-      try {
-        unlinkSync(blob.path);
-        blobsRemoved += 1;
-        blobBytesRemoved += blob.bytes;
-        totalBlobBytes -= blob.bytes;
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-          totalBlobBytes -= blob.bytes;
-        } else {
-          report.errors.push(`Could not evict rollback blob ${blob.path}: ${String(error)}`);
-        }
-      }
-    }
-  }
-
-  report.blobsRemoved = blobsRemoved;
-  report.blobBytesRemoved = blobBytesRemoved;
-  report.remainingBlobBytes = Math.max(0, totalBlobBytes);
-  report.bytesRemoved += blobBytesRemoved;
-  report.remainingBytes += Math.max(0, totalBlobBytes);
+  report.blobsRemoved = gc.removed_objs;
+  report.blobBytesRemoved = gc.removed_bytes;
+  report.remainingBlobBytes = Math.max(0, gc.remaining_bytes);
+  report.bytesRemoved += gc.removed_bytes;
+  report.remainingBytes += Math.max(0, gc.remaining_bytes);
 }
 
 export function pruneSnapshots(options: PruneOptions): PruneReport {

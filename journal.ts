@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import {
   chmodSync,
   closeSync,
@@ -8,18 +8,23 @@ import {
   lstatSync,
   mkdirSync,
   openSync,
-  readFileSync,
   readlinkSync,
   realpathSync,
   renameSync,
   rmdirSync,
   rmSync,
   symlinkSync,
-  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, win32 } from "node:path";
 import { homedir } from "node:os";
+import {
+  packCaptureBatchSync,
+  packPreflightAndRestoreSync,
+  packReadBlobSync,
+  packStoreBlobSync,
+  packVerifyBlobSync,
+} from "./native-store.js";
 
 export function expandHomePrefix(value: string): string {
   if (value === "~") return homedir();
@@ -48,11 +53,10 @@ export type FileState =
   | { kind: "file"; blob: string; mode: number }
   | { kind: "symlink"; target: string };
 
-function blobPath(blob: string, blobRoot = defaultBlobRoot()): string {
+function assertValidBlobDigest(blob: string): void {
   if (!BLOB_HASH_RE.test(blob)) {
     throw new Error(`Invalid rollback blob digest: ${blob}`);
   }
-  return join(blobRoot, blob.slice(0, 2), blob.slice(2));
 }
 
 export interface AtomicWriteOptions {
@@ -118,34 +122,8 @@ export function writeAtomicFile(destPath: string, content: Buffer | string, opti
   }
 }
 
-const BLOB_TOUCH_INTERVAL_MS = 60 * 60 * 1_000;
-
-export function storeBlob(content: Buffer, blobRoot = defaultBlobRoot(), options: { fsync?: boolean } = {}): string {
-  const blob = createHash("sha256").update(content).digest("hex");
-  const path = blobPath(blob, blobRoot);
-  let needsWrite = true;
-  try {
-    const st = lstatSync(path);
-    if (st.isFile() && !st.isSymbolicLink() && st.size === content.length) {
-      needsWrite = false;
-      // Keep reused blobs fresh for age-based blob GC without syscall spam on repeated dedup hits.
-      const nowMs = Date.now();
-      if (nowMs - st.mtimeMs > BLOB_TOUCH_INTERVAL_MS) {
-        try {
-          const nowSec = nowMs / 1000;
-          utimesSync(path, nowSec, nowSec);
-        } catch {}
-      }
-    }
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
-  }
-  if (needsWrite) {
-    // Write + atomic rename (with optional fsync): a crash or full disk mid-write must never
-    // leave a truncated blob at the final path.
-    writeAtomicFile(path, content, { mode: 0o600, tempPrefix: `.blob-${process.pid}-`, fsync: options.fsync });
-  }
-  return blob;
+export function storeBlob(content: Buffer, blobRoot = defaultBlobRoot(), _options: { fsync?: boolean } = {}): string {
+  return packStoreBlobSync(blobRoot, content);
 }
 
 /**
@@ -195,6 +173,7 @@ export function readBatchManifest(
   manifestBlob: string,
   blobRoot = defaultBlobRoot(),
 ): ManifestFileChange[] {
+  assertValidBlobDigest(manifestBlob);
   const key = `${blobRoot}\0${manifestBlob}`;
   const cached = manifestMemo.get(key);
   if (cached) {
@@ -202,10 +181,7 @@ export function readBatchManifest(
     manifestMemo.set(key, cached);
     return cached;
   }
-  const content = readFileSync(blobPath(manifestBlob, blobRoot));
-  if (createHash("sha256").update(content).digest("hex") !== manifestBlob) {
-    throw new Error(`Corrupt rollback batch manifest blob: ${manifestBlob}`);
-  }
+  const content = packReadBlobSync(blobRoot, manifestBlob);
   const parsed = JSON.parse(content.toString("utf8")) as { version?: unknown; changes?: unknown };
   if (parsed?.version !== 1 || !Array.isArray(parsed.changes)) {
     throw new Error(`Invalid rollback batch manifest: ${manifestBlob}`);
@@ -279,11 +255,40 @@ export function isWithin(root: string, path: string, allowEqual = true): boolean
   return isCanonicalWithinPath(canonicalRoot, canonicalParentPath(path), allowEqual);
 }
 
-export function isHcomSandbox(env: NodeJS.ProcessEnv = process.env): boolean {
-  return env.HCOM_WORKER_SANDBOX === "workspace" || env.HCOM_WORKER_SANDBOX === "podman-workspace";
+export function mutationPaths(toolName: string, input: unknown, cwd: string): string[] {
+  const value = input && typeof input === "object" ? input as Record<string, unknown> : {};
+  let candidate: unknown;
+  if (toolName === "write" || toolName === "edit") candidate = value.path;
+  else if (toolName === "ts_morph") candidate = value.filePath;
+  if (typeof candidate !== "string" || !candidate.trim()) return [];
+  const normalized = toolName === "write" || toolName === "edit" ? normalizeWriteEditPath(candidate, cwd) : candidate;
+  return [canonicalMutationPath(normalized, cwd)];
 }
 
-export function captureFileState(path: string, blobRoot = defaultBlobRoot(), options: { fsync?: boolean } = {}): FileState {
+export function seedStatMemo(
+  path: string,
+  blobRoot: string,
+  info: { dev: number; ino: number; size: number; mode: number; mtimeMs: number; ctimeMs: number; blob: string },
+  hashedAt = Date.now(),
+): void {
+  const key = `${blobRoot}\0${path}`;
+  if (statMemo.size >= STAT_MEMO_LIMIT && !statMemo.has(key)) {
+    const oldest = statMemo.keys().next().value;
+    if (oldest !== undefined) statMemo.delete(oldest);
+  }
+  statMemo.set(key, {
+    dev: info.dev,
+    ino: info.ino,
+    size: info.size,
+    mode: info.mode & 0o777,
+    mtimeMs: info.mtimeMs,
+    ctimeMs: info.ctimeMs,
+    hashedAt,
+    blob: info.blob,
+  });
+}
+
+export function captureFileState(path: string, blobRoot = defaultBlobRoot(), _options: { fsync?: boolean } = {}): FileState {
   let stat: ReturnType<typeof lstatSync> | undefined;
   try {
     stat = lstatSync(path, { throwIfNoEntry: false });
@@ -302,22 +307,25 @@ export function captureFileState(path: string, blobRoot = defaultBlobRoot(), opt
     && memo.mtimeMs === stat.mtimeMs && memo.ctimeMs === stat.ctimeMs
     && memo.hashedAt - stat.mtimeMs > RACY_WINDOW_MS
   ) {
-    try {
-      const bst = lstatSync(blobPath(memo.blob, blobRoot), { throwIfNoEntry: false });
-      if (bst && bst.isFile() && !bst.isSymbolicLink() && bst.size === stat.size) {
-        statMemo.delete(key);
-        statMemo.set(key, memo);
-        return { kind: "file", blob: memo.blob, mode };
-      }
-    } catch {}
+    statMemo.delete(key);
+    statMemo.set(key, memo);
+    return { kind: "file", blob: memo.blob, mode };
   }
   const hashedAt = Date.now();
-  const blob = storeBlob(readFileSync(path), blobRoot, options);
-  if (statMemo.size >= STAT_MEMO_LIMIT) {
-    const oldest = statMemo.keys().next().value;
-    if (oldest !== undefined) statMemo.delete(oldest);
+  const [item] = packCaptureBatchSync(blobRoot, [path]);
+  if (!item || !item.ok || !item.state || item.state.kind !== "file") {
+    throw new Error(item?.error ?? `Rollback failed to capture ${path}`);
   }
-  statMemo.set(key, { dev: stat.dev, ino: stat.ino, size: stat.size, mode, mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs, hashedAt, blob });
+  const blob = item.state.blob;
+  seedStatMemo(path, blobRoot, {
+    dev: stat.dev,
+    ino: stat.ino,
+    size: stat.size,
+    mode,
+    mtimeMs: stat.mtimeMs,
+    ctimeMs: stat.ctimeMs,
+    blob,
+  }, hashedAt);
   return { kind: "file", blob, mode };
 }
 
@@ -330,9 +338,9 @@ export function sameFileState(a: FileState, b: FileState): boolean {
 
 export function verifyBlobIntegrity(state: FileState, blobRoot = defaultBlobRoot(), verifiedBlobs?: Set<string>): void {
   if (state.kind !== "file") return;
+  assertValidBlobDigest(state.blob);
   if (verifiedBlobs?.has(state.blob)) return;
-  const content = readFileSync(blobPath(state.blob, blobRoot));
-  if (createHash("sha256").update(content).digest("hex") !== state.blob) throw new Error(`Corrupt rollback blob: ${state.blob}`);
+  packVerifyBlobSync(blobRoot, state.blob);
   verifiedBlobs?.add(state.blob);
 }
 
@@ -393,16 +401,32 @@ export function restoreFileState(
     }
     return;
   }
-  // Fail closed like the "missing" branch above before reading/hashing the blob:
+  // Fail closed like the "missing" branch above before touching PackStore:
   // a directory that took the file's place may hold unrelated, unjournaled work.
   if (existing?.isDirectory()) {
     throw new Error(`Refusing to replace directory with a restored file: ${path} (move the directory aside first)`);
   }
-  const content = readFileSync(blobPath(state.blob, blobRoot));
-  if (!options.preverified) {
-    if (createHash("sha256").update(content).digest("hex") !== state.blob) throw new Error(`Corrupt rollback blob: ${state.blob}`);
+  assertValidBlobDigest(state.blob);
+  const res = packPreflightAndRestoreSync(
+    blobRoot,
+    [{ path, kind: "file", blob: state.blob, mode: state.mode }],
+    false,
+  );
+  if (!res.ok) {
+    throw new Error(res.error ?? `Corrupt or missing rollback blob: ${state.blob}`);
   }
-  writeAtomicFile(path, content, { mode: state.mode, fsync: options.fsync, knownDirs: options.knownDirs });
+  const item = res.results?.[0];
+  if (item && item.dev !== undefined && item.ino !== undefined && item.size !== undefined) {
+    seedStatMemo(path, blobRoot, {
+      dev: item.dev,
+      ino: item.ino,
+      size: item.size,
+      mode: state.mode,
+      mtimeMs: item.mtime_ms ?? 0,
+      ctimeMs: item.ctime_ms ?? 0,
+      blob: state.blob,
+    });
+  }
 }
 
 /**
@@ -419,16 +443,7 @@ function normalizeWriteEditPath(input: string, cwd: string): string {
   return expandHomePrefix(value);
 }
 
-export function mutationPaths(toolName: string, input: unknown, cwd: string, sandboxed: boolean): string[] {
-  const value = input && typeof input === "object" ? input as Record<string, unknown> : {};
-  let candidate: unknown;
-  if (toolName === "write" || toolName === "edit") candidate = value.path;
-  else if (toolName === "ts_morph") candidate = value.filePath;
-  if (typeof candidate !== "string" || !candidate.trim()) return [];
-  const normalized = toolName === "write" || toolName === "edit" ? normalizeWriteEditPath(candidate, cwd) : candidate;
-  const path = canonicalMutationPath(normalized, cwd);
-  return sandboxed && !isWithin(cwd, path) ? [] : [path];
-}
+
 
 const DESTRUCTIVE_SEGMENT_REGEX = /(?:^|[\s;&|(=`/])(?:rm|rmdir|shred|unlink)(?:\s|$)|(?:^|[\s;&|(])(?:del|erase|rd)\s+\S|\btruncate\s+(?:-s|--size)\b|\bfind\b[^\n]*\s-delete(?:\s|$)|\bxargs\b[^\n]*\s(?:rm|rmdir)\b|git\s+(?:reset\s+--hard|clean\b|checkout\s+(?:--|\.)|restore\b|switch\s+--force|branch\s+-D\b)|(?:^|[\s;&|(])\bdd\b[^\n]*\bof=|\b(?:mkfs(?:\.\w+)?|wipefs)\b|\b(?:DROP\s+TABLE|DROP\s+DATABASE|TRUNCATE\s+TABLE|DELETE\s+FROM)\b|\bremove-item\b/i;
 

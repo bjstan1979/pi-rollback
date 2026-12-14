@@ -8,19 +8,27 @@ import {
   bashPathHints,
   canonicalMutationPath,
   captureFileState,
+  defaultBlobRoot,
   defaultSnapshotRoot,
   type FileState,
   isDestructiveCommand,
-  isHcomSandbox,
   isWithin,
   mutationPaths,
   removeEmptyDirSafe,
   restoreFileState,
   sameFileState,
+  seedStatMemo,
   storeBatchManifest,
   verifyBlobIntegrity,
   verifyRestoreFileState,
 } from "./journal.js";
+import {
+  packCaptureBatchAsync,
+  packPreflightAndRestoreAsync,
+  packWatchDrainAsync,
+  packWatchRegisterAsync,
+  type RestoreOpInput,
+} from "./native-store.js";
 import {
   assertSafeLayoutRoot,
   createLease,
@@ -94,7 +102,6 @@ import {
   capture,
   restore,
   safeHash,
-  sandboxStore,
   sessionStore,
   snapshotDir,
   validateStagedPaths,
@@ -154,7 +161,6 @@ async function saveCheckpoint(
   pi: ExtensionAPI,
   ctx: CheckpointContext,
   label: string,
-  sandboxed: boolean,
   labeledEntries: Set<string> = new Set(),
 ): Promise<Checkpoint | undefined> {
   const entryId = ctx.sessionManager.getLeafId();
@@ -165,13 +171,8 @@ async function saveCheckpoint(
     seq: currentSeq(ctx),
     label,
     createdAt: Date.now(),
-    mode: sandboxed ? "sandbox" : "normal",
+    mode: "normal",
   };
-  if (sandboxed) {
-    const storeBase = sandboxStore(ctx.cwd, ctx.sessionManager.getSessionId());
-    const tree = await capture(pi, ctx.cwd, storeBase);
-    checkpoint.sandbox = { root: ctx.cwd, tree, storeBase };
-  }
   // Keep the first label a session entry receives (e.g. the run-boundary label
   // from turn_start) instead of overwriting it with later checkpoints that
   // share the same leaf.
@@ -194,14 +195,11 @@ const GAP_MUTATING_TOOLS = new Set(["write", "edit", "ts_morph", "bash", "powers
 
 function ensureDirsForRedo(
   dirs: readonly string[] | undefined,
-  sandboxed: boolean,
-  cwd: string,
   applied: AppliedState[],
 ): void {
   if (!dirs?.length) return;
   const sorted = [...new Set(dirs)].sort((a, b) => a.length - b.length);
   for (const dir of sorted) {
-    if (sandboxed && !isWithin(cwd, dir, false)) continue;
     let st: ReturnType<typeof lstatSync> | undefined;
     try { st = lstatSync(dir, { throwIfNoEntry: false }); } catch {}
     if (!st) {
@@ -213,15 +211,12 @@ function ensureDirsForRedo(
 
 function pruneCreatedDirsForRollback(
   dirs: readonly string[] | undefined,
-  sandboxed: boolean,
-  cwd: string,
   applied: AppliedState[],
   knownDirs?: Set<string>,
 ): void {
   if (!dirs?.length) return;
   const sorted = [...new Set(dirs)].sort((a, b) => b.length - a.length);
   for (const dir of sorted) {
-    if (sandboxed && !isWithin(cwd, dir, false)) continue;
     if (removeEmptyDirSafe(dir)) {
       knownDirs?.delete(dir);
       applied.push({ kind: "mkdir", path: dir });
@@ -238,14 +233,11 @@ function pruneCreatedDirsForRollback(
 function preflightFileMutations(
   selected: readonly Mutation[],
   side: "before" | "after",
-  sandboxed: boolean,
-  cwd: string,
   blobRoot?: string,
 ): void {
   const priorRoots: string[] = [];
   const verifiedBlobs = new Set<string>();
   const checkFile = (path: string, state: FileState): void => {
-    if (sandboxed && !isWithin(cwd, path)) throw new Error(`Sandbox rollback refused external path: ${path}`);
     if (priorRoots.some((root) => isWithin(root, path))) {
       verifyBlobIntegrity(state, blobRoot, verifiedBlobs);
     } else {
@@ -274,30 +266,26 @@ async function applyMutation(
   pi: ExtensionAPI,
   mutation: Mutation,
   side: "before" | "after",
-  sandboxed: boolean,
-  cwd: string,
   blobRoot: string | undefined,
   extraStores: readonly string[],
   applied: AppliedState[],
   ioOptions: { fsync?: boolean; preverified?: boolean; knownDirs?: Set<string> } = {},
 ): Promise<{ files: number }> {
   if (mutation.kind === "file") {
-    if (sandboxed && !isWithin(cwd, mutation.path)) throw new Error(`Sandbox rollback refused external path: ${mutation.path}`);
-    if (side === "after") ensureDirsForRedo(mutation.createdDirs, sandboxed, cwd, applied);
+    if (side === "after") ensureDirsForRedo(mutation.createdDirs, applied);
     const undo: AppliedState = { kind: "file", path: mutation.path, state: captureFileState(mutation.path, blobRoot, ioOptions) };
     restoreFileState(mutation.path, mutation[side], blobRoot, ioOptions);
     applied.push(undo);
-    if (side === "before") pruneCreatedDirsForRollback(mutation.createdDirs, sandboxed, cwd, applied, ioOptions.knownDirs);
+    if (side === "before") pruneCreatedDirsForRollback(mutation.createdDirs, applied, ioOptions.knownDirs);
     return { files: 1 };
   }
   if (mutation.kind === "batch") {
     const changes = resolveBatchChanges(mutation, blobRoot);
     let count = 0;
     if (side === "after") {
-      ensureDirsForRedo(mutation.createdDirs, sandboxed, cwd, applied);
+      ensureDirsForRedo(mutation.createdDirs, applied);
       for (let i = 0; i < changes.length; i += 1) {
         const ch = changes[i]!;
-        if (sandboxed && !isWithin(cwd, ch.path)) throw new Error(`Sandbox rollback refused external path: ${ch.path}`);
         const undo: AppliedState = { kind: "file", path: ch.path, state: captureFileState(ch.path, blobRoot, ioOptions) };
         restoreFileState(ch.path, ch.after, blobRoot, ioOptions);
         applied.push(undo);
@@ -306,17 +294,15 @@ async function applyMutation(
     } else {
       for (let i = changes.length - 1; i >= 0; i -= 1) {
         const ch = changes[i]!;
-        if (sandboxed && !isWithin(cwd, ch.path)) throw new Error(`Sandbox rollback refused external path: ${ch.path}`);
         const undo: AppliedState = { kind: "file", path: ch.path, state: captureFileState(ch.path, blobRoot, ioOptions) };
         restoreFileState(ch.path, ch.before, blobRoot, ioOptions);
         applied.push(undo);
         count += 1;
       }
-      pruneCreatedDirsForRollback(mutation.createdDirs, sandboxed, cwd, applied, ioOptions.knownDirs);
+      pruneCreatedDirsForRollback(mutation.createdDirs, applied, ioOptions.knownDirs);
     }
     return { files: count };
   }
-  if (sandboxed && resolve(mutation.root) !== resolve(cwd)) throw new Error(`Sandbox rollback refused external root: ${mutation.root}`);
   const restored = await restore(pi, mutation.root, mutation[side], mutation.storeBase, extraStores);
   ioOptions.knownDirs?.clear();
   applied.push({ kind: "root", root: mutation.root, tree: restored.before, storeBase: mutation.storeBase });
@@ -348,15 +334,10 @@ async function undoApplied(
 async function restoreAfterNavigateAbort(
   pi: ExtensionAPI,
   ctx: CheckpointContext,
-  sandboxBefore: string | undefined,
-  sandboxRef: { root: string; storeBase: string } | undefined,
   applied: AppliedState[],
   blobRoot: string | undefined,
   extraStores: readonly string[],
 ): Promise<void> {
-  if (sandboxBefore && sandboxRef) {
-    await restore(pi, sandboxRef.root, sandboxBefore, sandboxRef.storeBase, extraStores);
-  }
   await undoApplied(pi, applied, blobRoot, extraStores, (message) => notify(ctx, message));
 }
 
@@ -394,12 +375,117 @@ async function assertRedoGuards(
   blobRoot: string | undefined,
   extraStores: readonly string[],
 ): Promise<void> {
-  for (const guard of redo.fileGuards ?? []) {
-    if (!sameFileState(captureFileState(guard.path, blobRoot), guard.state)) throw new Error(`Redo unavailable because ${guard.path} changed after rollback`);
+  const fileGuards = redo.fileGuards ?? [];
+  if (fileGuards.length > 0) {
+    const resolvedBlobRoot = blobRoot ?? defaultBlobRoot();
+    const states = await packCaptureBatchAsync(resolvedBlobRoot, fileGuards.map((g) => g.path));
+    for (let i = 0; i < fileGuards.length; i += 1) {
+      const guard = fileGuards[i]!;
+      const item = states[i];
+      if (!item || !item.ok || !item.state || !sameFileState(item.state, guard.state)) {
+        throw new Error(`Redo unavailable because ${guard.path} changed after rollback`);
+      }
+    }
   }
   for (const guard of redo.rootGuards ?? []) {
     if (await capture(pi, guard.root, guard.storeBase, extraStores) !== guard.tree) throw new Error(`Redo unavailable because ${guard.root} changed after rollback`);
   }
+}
+
+function toRestoreOp(path: string, state: FileState): RestoreOpInput {
+  if (state.kind === "missing") return { path, kind: "missing" };
+  if (state.kind === "symlink") return { path, kind: "symlink", target: state.target };
+  return { path, kind: "file", blob: state.blob, mode: state.mode };
+}
+
+async function applyMutationsFast(
+  pi: ExtensionAPI,
+  selected: readonly Mutation[],
+  side: "before" | "after",
+  blobRoot: string | undefined,
+  extraStores: readonly string[],
+  applied: AppliedState[],
+): Promise<{ files: number; fileGuards?: Array<{ path: string; state: FileState }>; rootGuards?: RootState[] }> {
+  const hasRoot = selected.some((m) => m.kind === "root");
+  if (hasRoot) {
+    let files = 0;
+    const restoreIo = { fsync: false, preverified: true, knownDirs: new Set<string>() };
+    preflightFileMutations(selected, side, blobRoot);
+    for (const mutation of selected) {
+      const outcome = await applyMutation(pi, mutation, side, blobRoot, extraStores, applied, restoreIo);
+      files += outcome.files;
+    }
+    const guards = side === "before" ? await captureRedoGuards(pi, [...selected], blobRoot, extraStores) : {};
+    return { files, ...guards };
+  }
+
+  const resolvedBlobRoot = blobRoot ?? defaultBlobRoot();
+  const finalOps = new Map<string, FileState>();
+  const allDirs: string[] = [];
+  let files = 0;
+
+  for (const mutation of selected) {
+    if (mutation.kind !== "root" && mutation.createdDirs?.length) allDirs.push(...mutation.createdDirs);
+    if (mutation.kind === "file") {
+      finalOps.set(mutation.path, mutation[side]);
+      files += 1;
+      continue;
+    }
+    if (mutation.kind === "batch") {
+      const changes = resolveBatchChanges(mutation, blobRoot);
+      if (side === "before") {
+        for (let i = changes.length - 1; i >= 0; i -= 1) {
+          const ch = changes[i]!;
+          finalOps.set(ch.path, ch.before);
+          files += 1;
+        }
+      } else {
+        for (let i = 0; i < changes.length; i += 1) {
+          const ch = changes[i]!;
+          finalOps.set(ch.path, ch.after);
+          files += 1;
+        }
+      }
+    }
+  }
+
+  if (side === "after") ensureDirsForRedo(allDirs, applied);
+
+  const opsList: RestoreOpInput[] = [];
+  const fileGuards: Array<{ path: string; state: FileState }> = [];
+  for (const [path, state] of finalOps) {
+    opsList.push(toRestoreOp(path, state));
+    if (side === "before") fileGuards.push({ path, state });
+  }
+
+  const res = await packPreflightAndRestoreAsync(resolvedBlobRoot, opsList, true);
+  if (!res.ok) {
+    throw new Error(res.error ?? "Rollback restore failed");
+  }
+
+  const now = Date.now();
+  for (let i = 0; i < (res.results?.length ?? 0); i += 1) {
+    const r = res.results![i]!;
+    if (r.undo) applied.push({ kind: "file", path: r.path, state: r.undo });
+    const targetState = finalOps.get(r.path);
+    if (targetState?.kind === "file" && r.dev !== undefined && r.ino !== undefined && r.size !== undefined) {
+      seedStatMemo(r.path, resolvedBlobRoot, {
+        dev: r.dev,
+        ino: r.ino,
+        size: r.size,
+        mode: targetState.mode,
+        mtimeMs: r.mtime_ms ?? 0,
+        ctimeMs: r.ctime_ms ?? 0,
+        blob: targetState.blob,
+      }, now);
+    }
+  }
+
+  if (side === "before") pruneCreatedDirsForRollback(allDirs, applied);
+
+  return side === "before"
+    ? { files, fileGuards, rootGuards: [] }
+    : { files };
 }
 
 export interface RollbackExtensionOptions {
@@ -421,7 +507,6 @@ export interface RollbackExtensionOptions {
 }
 
 export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExtensionOptions = {}): void {
-  const sandboxed = isHcomSandbox();
   const deepTracking = process.env.PI_ROLLBACK_DEEP_TRACKING === "1";
   const guardDestructive = process.env.PI_ROLLBACK_GUARD_DESTRUCTIVE !== "0" && process.env.PI_ROLLBACK_GUARD_DESTRUCTIVE !== "false";
   const normalLayoutRoot = options.normalLayoutRoot ?? defaultSnapshotRoot();
@@ -440,7 +525,7 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
   const backgroundDrainMs = parseBackgroundDrainMs(settingsPath, options.pruneEnv ?? process.env);
   const ignorePaths = options.ignorePaths
     ?? parseIgnorePaths(settingsPath, options.pruneEnv ?? process.env);
-  const seccompProbe = !sandboxed && seccompEnabled
+  const seccompProbe = seccompEnabled
     ? probeSeccompSupport(false)
     : undefined;
   const seccompActive = Boolean(seccompProbe?.supported);
@@ -456,7 +541,7 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
     maxFiles: options.maxOverlayFiles ?? parsedOverlayLimits.maxFiles,
     maxBytes: options.maxOverlayBytes ?? parsedOverlayLimits.maxBytes,
   };
-  const overlayProbe = !sandboxed && !seccompActive && overlayEnabled
+  const overlayProbe = !seccompActive && overlayEnabled
     ? probeOverlaySupport(false, overlayBackendPref)
     : undefined;
   const overlayActive = Boolean(overlayProbe?.supported);
@@ -483,6 +568,8 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
   let recentNamedLabels: string[] = [];
   const pendingFiles = new Map<string, PendingFile>();
   const pendingRoots = new Map<string, PendingRoot>();
+  const watchedPaths = new Set<string>();
+  const resolvedBlobRoot = options.blobRoot ?? defaultBlobRoot();
 
   const refreshNamedLabels = (ctx: BranchContext): void => {
     try {
@@ -495,11 +582,6 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
 
   const layoutFor = (ctx: CheckpointContext): { root: string; mode: PruneMode; candidate: string } => {
     const sessionHash = safeHash(ctx.sessionManager.getSessionId());
-    if (sandboxed) {
-      const root = join(ctx.cwd, ".pi", ".rollback-snapshots");
-      assertSafeLayoutRoot(root, ctx.cwd);
-      return { root, mode: "sandbox", candidate: sessionHash };
-    }
     assertSafeLayoutRoot(normalLayoutRoot);
     return { root: normalLayoutRoot, mode: "normal", candidate: `sessions/${sessionHash}` };
   };
@@ -539,12 +621,8 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
       if (entry.customType === MUTATION_TYPE) {
         const mutation = entry.data as Partial<RootMutation>;
         if (mutation.kind === "root") addStore(mutation.storeBase, mutation.root);
-      } else if (entry.customType === CHECKPOINT_TYPE) {
-        const checkpoint = entry.data as Partial<Checkpoint>;
-        addStore(checkpoint.sandbox?.storeBase, checkpoint.sandbox?.root);
       } else if (entry.customType === REDO_TYPE) {
         const redo = entry.data as Partial<RedoRecord>;
-        addStore(redo.sandbox?.storeBase, redo.sandbox?.root);
         for (const guard of redo.rootGuards ?? []) addStore(guard.storeBase, guard.root);
         for (const mutation of redo.mutations ?? []) if (mutation.kind === "root") addStore(mutation.storeBase, mutation.root);
       }
@@ -584,7 +662,6 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
   };
 
   const touchSessionActivityIfPresent = (ctx: CheckpointContext): void => {
-    if (sandboxed) return;
     try {
       const sessionDir = sessionStore(ctx.sessionManager.getSessionId(), normalLayoutRoot);
       const st = existsSync(sessionDir) ? lstatSync(sessionDir) : undefined;
@@ -667,7 +744,7 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
   const background = createBackgroundTracking(pi, {
     root: normalLayoutRoot, blobRoot: options.blobRoot, binary: seccompProbe?.binaryPath,
     ...overlayLimits, maxFileBytes, drainMs: backgroundDrainMs, ignorePaths,
-    enabled: () => !sandboxed && !rollbackDisabled && seccompEnabled,
+    enabled: () => !rollbackDisabled && seccompEnabled,
     navigating: () => !!activeNavOp,
     append: (ctx, changes, dirs) => { appendFileBatch(ctx, changes, dirs, "tool"); },
   });
@@ -746,12 +823,11 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
       layoutRoot: layout.root,
       mode: layout.mode,
       currentCandidate: layout.candidate,
-      containmentRoot: layout.mode === "sandbox" ? ctx.cwd : undefined,
       config: pruneConfig,
       dependencies: options.pruneDependencies,
-      blobRoot: layout.mode === "normal" ? options.blobRoot : undefined,
-      protectedBlobs: layout.mode === "normal" ? collectActiveSessionBlobs(ctx) : undefined,
-      sessionsDir: layout.mode === "normal" ? sessionsDir : undefined,
+      blobRoot: options.blobRoot,
+      protectedBlobs: collectActiveSessionBlobs(ctx),
+      sessionsDir,
     });
     if (!report.errors.length) {
       lastPruneAt = now;
@@ -799,8 +875,83 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
     appendFileBatch(ctx, changes, createdDirs, "tool");
   };
 
+  const flushPendingFilesAsync = async (ctx: CheckpointContext, onlyOrigin?: "tool" | "bash"): Promise<void> => {
+    const items: PendingFile[] = [];
+    for (const [key, item] of [...pendingFiles.entries()]) {
+      if (onlyOrigin && item.origin !== onlyOrigin) continue;
+      pendingFiles.delete(key);
+      if (item.origin === "bash" && item.before.kind === "missing") {
+        let st: ReturnType<typeof lstatSync> | undefined;
+        try { st = lstatSync(item.path, { throwIfNoEntry: false }); } catch {}
+        if (st && !st.isFile() && !st.isSymbolicLink()) continue;
+      }
+      items.push(item);
+    }
+    if (items.length === 0) return;
+    if (items.length === 1) {
+      pendingFiles.set(items[0]!.path, items[0]!);
+      flushPendingFiles(ctx, onlyOrigin);
+      const onlyPath = items[0]!.path;
+      if (!watchedPaths.has(onlyPath)) {
+        watchedPaths.add(onlyPath);
+        try { await packWatchRegisterAsync(resolvedBlobRoot, ctx.sessionManager.getSessionId(), [onlyPath]); } catch {}
+      }
+      return;
+    }
+
+    const changes: BatchFileChange[] = [];
+    const createdDirs: string[] = [];
+    const newWatchPaths: string[] = [];
+    try {
+      const captured = await packCaptureBatchAsync(resolvedBlobRoot, items.map((it) => it.path));
+      const now = Date.now();
+      for (let i = 0; i < items.length; i += 1) {
+        const item = items[i]!;
+        const cap = captured[i];
+        if (!cap || !cap.ok || !cap.state) {
+          notify(ctx, `Rollback could not record ${item.path}: ${cap?.error ?? "capture failed"}`);
+          continue;
+        }
+        const after = cap.state as FileState;
+        if (after.kind === "file" && cap.dev !== undefined && cap.ino !== undefined && cap.size !== undefined) {
+          seedStatMemo(item.path, resolvedBlobRoot, {
+            dev: cap.dev,
+            ino: cap.ino,
+            size: cap.size,
+            mode: after.mode,
+            mtimeMs: cap.mtime_ms ?? 0,
+            ctimeMs: cap.ctime_ms ?? 0,
+            blob: after.blob,
+          }, now);
+        }
+        if (!sameFileState(item.before, after)) {
+          changes.push({ path: item.path, before: item.before, after });
+          if (item.missingDirs?.length && after.kind !== "missing") {
+            for (const dir of item.missingDirs) {
+              let dst: ReturnType<typeof lstatSync> | undefined;
+              try { dst = lstatSync(dir, { throwIfNoEntry: false }); } catch {}
+              if (dst && dst.isDirectory() && !dst.isSymbolicLink()) createdDirs.push(dir);
+            }
+          }
+        }
+        if (!watchedPaths.has(item.path)) {
+          watchedPaths.add(item.path);
+          newWatchPaths.push(item.path);
+        }
+      }
+    } catch (error) {
+      for (const item of items) pendingFiles.set(item.path, item);
+      flushPendingFiles(ctx, onlyOrigin);
+      return;
+    }
+    appendFileBatch(ctx, changes, createdDirs, "tool");
+    if (newWatchPaths.length > 0) {
+      try { await packWatchRegisterAsync(resolvedBlobRoot, ctx.sessionManager.getSessionId(), newWatchPaths); } catch {}
+    }
+  };
+
   const flushPending = async (ctx: CheckpointContext): Promise<void> => {
-    flushPendingFiles(ctx);
+    await flushPendingFilesAsync(ctx);
     const batch: PendingMutationRecord[] = [];
     for (const item of pendingRoots.values()) {
       try {
@@ -840,7 +991,6 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
   const EXTERNAL_MISSING_SKIP_THRESHOLD = 2_048;
 
   const captureExternalChanges = async (ctx: CheckpointContext, full = false): Promise<void> => {
-    if (sandboxed) return;
     const latestFiles = new Map<string, FileState>();
     for (const item of mutations(ctx)) {
       if (item.kind === "file") {
@@ -853,16 +1003,84 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
         } catch {}
       }
     }
-    const skipMissing = !full && latestFiles.size > EXTERNAL_MISSING_SKIP_THRESHOLD;
-    const changes: BatchFileChange[] = [];
-    for (const [path, before] of latestFiles) {
-      if (skipMissing && before.kind === "missing") continue;
-      try {
-        const after = captureFileState(path, options.blobRoot);
-        if (!sameFileState(before, after)) changes.push({ path, before, after });
-      } catch (error) {
-        notify(ctx, `Rollback could not inspect ${path}: ${String(error)}`);
+    if (latestFiles.size === 0) return;
+
+    const sessionId = ctx.sessionManager.getSessionId();
+    const unwatched: string[] = [];
+    for (const path of latestFiles.keys()) {
+      if (!watchedPaths.has(path)) {
+        watchedPaths.add(path);
+        unwatched.push(path);
       }
+    }
+    if (unwatched.length > 0) {
+      try { await packWatchRegisterAsync(resolvedBlobRoot, sessionId, unwatched); } catch {}
+    }
+
+    const skipMissing = !full && latestFiles.size > EXTERNAL_MISSING_SKIP_THRESHOLD;
+    let inspectPaths: string[];
+    if (full) {
+      try { await packWatchDrainAsync(resolvedBlobRoot, sessionId); } catch {}
+      inspectPaths = [];
+      for (const [path, before] of latestFiles) {
+        if (skipMissing && before.kind === "missing") continue;
+        inspectPaths.push(path);
+      }
+    } else {
+      let drain: { overflow: boolean; dirty: string[] } = { overflow: true, dirty: [] };
+      try {
+        drain = await packWatchDrainAsync(resolvedBlobRoot, sessionId);
+      } catch {
+        drain = { overflow: true, dirty: [] };
+      }
+      if (drain.overflow) {
+        inspectPaths = [];
+        for (const [path, before] of latestFiles) {
+          if (skipMissing && before.kind === "missing") continue;
+          inspectPaths.push(path);
+        }
+      } else {
+        const set = new Set<string>();
+        for (const p of drain.dirty) if (latestFiles.has(p)) set.add(p);
+        for (const p of unwatched) {
+          const st = latestFiles.get(p);
+          if (st && !(skipMissing && st.kind === "missing")) set.add(p);
+        }
+        inspectPaths = [...set];
+      }
+    }
+
+    if (inspectPaths.length === 0) return;
+
+    const changes: BatchFileChange[] = [];
+    try {
+      const captured = await packCaptureBatchAsync(resolvedBlobRoot, inspectPaths);
+      const now = Date.now();
+      for (let i = 0; i < inspectPaths.length; i += 1) {
+        const path = inspectPaths[i]!;
+        const before = latestFiles.get(path)!;
+        const cap = captured[i];
+        if (!cap || !cap.ok || !cap.state) {
+          notify(ctx, `Rollback could not inspect ${path}: ${cap?.error ?? "capture failed"}`);
+          continue;
+        }
+        const after = cap.state as FileState;
+        if (after.kind === "file" && cap.dev !== undefined && cap.ino !== undefined && cap.size !== undefined) {
+          seedStatMemo(path, resolvedBlobRoot, {
+            dev: cap.dev,
+            ino: cap.ino,
+            size: cap.size,
+            mode: after.mode,
+            mtimeMs: cap.mtime_ms ?? 0,
+            ctimeMs: cap.ctime_ms ?? 0,
+            blob: after.blob,
+          }, now);
+        }
+        if (!sameFileState(before, after)) changes.push({ path, before, after });
+      }
+    } catch (error) {
+      notify(ctx, `Rollback external inspection failed: ${String(error)}`);
+      return;
     }
     appendFileBatch(ctx, changes, [], "external");
   };
@@ -878,7 +1096,7 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
     const bgInput = event.input as { action?: string; ssh?: unknown } | undefined;
     const bgLaunch = event.toolName === "bg_task_spawn" || event.toolName === "bg_task_watch" ||
       (event.toolName === "bg_task" && (bgInput?.action === "spawn" || bgInput?.action === "watch"));
-    if (!rollbackDisabled && !sandboxed && seccompEnabled && bgLaunch && !bgInput?.ssh && !background.available()) {
+    if (!rollbackDisabled && seccompEnabled && bgLaunch && !bgInput?.ssh && !background.available()) {
       return { block: true, reason: "Background rollback adapter missing. Use foreground bash for tracked writes." };
     }
     if (rollbackDisabled) {
@@ -894,13 +1112,12 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
       // Inside the try: a lease error (e.g. a concurrent prune holding the lock)
       // must degrade to a warning, never escape the hook and block the tool.
       protectCurrent(ctx);
-      if (sandboxed) return;
       if ((bgLaunch || GAP_MUTATING_TOOLS.has(event.toolName)) && background.count(ctx)) {
         flushPendingFiles(ctx);
         await background.sync(ctx);
       }
       const canonicalCwdForTool = existsSync(ctx.cwd) ? canonicalMutationPath(ctx.cwd, ctx.cwd) : resolve(ctx.cwd);
-      for (const path of mutationPaths(event.toolName, event.input, ctx.cwd, false)) {
+      for (const path of mutationPaths(event.toolName, event.input, ctx.cwd)) {
         if (!pendingFiles.has(path)) {
           const before = captureFileState(path, options.blobRoot);
           let missingDirs: string[] | undefined;
@@ -936,7 +1153,7 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
         try {
           if (needsCheckpoint) {
             await flushPending(ctx);
-            await saveCheckpoint(pi, ctx, `auto-before-destructive-${agentRun}-${currentTurnIndex}`, sandboxed, labeledEntries);
+            await saveCheckpoint(pi, ctx, `auto-before-destructive-${agentRun}-${currentTurnIndex}`, labeledEntries);
           }
           if (seccompHandlesBash) {
             // seccomp-unotify intercepts all local filesystem mutations across the entire process tree;
@@ -992,6 +1209,7 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
     emittedNudgePath = undefined;
     emittedUsernsNote = false;
     labeledEntries.clear();
+    watchedPaths.clear();
     referencedMemo = undefined;
     agentRun = 0;
     rollbackDisabled = false;
@@ -1059,7 +1277,7 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
       protectCurrent(ctx);
       await flushPending(ctx);
       await captureExternalChanges(ctx, false);
-      await saveCheckpoint(pi, ctx, `rollback-before-${agentRun}-${currentTurnIndex}`, sandboxed, labeledEntries);
+      await saveCheckpoint(pi, ctx, `rollback-before-${agentRun}-${currentTurnIndex}`, labeledEntries);
     } catch (error) {
       notify(ctx, `Rollback checkpoint skipped: ${String(error)}`);
     }
@@ -1070,7 +1288,7 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
     try {
       protectCurrent(ctx);
       await flushPending(ctx);
-      await saveCheckpoint(pi, ctx, `rollback-after-${agentRun}-${currentTurnIndex}`, sandboxed, labeledEntries);
+      await saveCheckpoint(pi, ctx, `rollback-after-${agentRun}-${currentTurnIndex}`, labeledEntries);
     } catch (error) {
       notify(ctx, `Rollback checkpoint skipped: ${String(error)}`);
     }
@@ -1188,49 +1406,27 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
       const sourceEntryId = ctx.sessionManager.getLeafId();
       if (!sourceEntryId) throw new Error("No active session entry to redo");
       let files = 0;
-      let sandboxBefore: string | undefined;
       let redo: RedoRecord;
       const applied: AppliedState[] = [];
       const selected = mutations(ctx).filter((item) => item.seq > target!.seq).sort((a, b) => b.seq - a.seq);
-      if (sandboxed && target.mode !== "sandbox") throw new Error("Sandbox rollback refuses checkpoints created outside sandbox mode");
 
-      if (target.mode === "sandbox") {
-        if (!sandboxed || !target.sandbox) throw new Error("Sandbox checkpoint can only be restored inside its sandbox workspace");
-        if (resolve(target.sandbox.root) !== resolve(ctx.cwd)) throw new Error("Sandbox checkpoint belongs to another workspace");
-        const restored = await restore(pi, target.sandbox.root, target.sandbox.tree, target.sandbox.storeBase, extraStores);
-        files += restored.files;
-        sandboxBefore = restored.before;
+      try {
+        const outcome = await applyMutationsFast(pi, selected, "before", options.blobRoot, extraStores, applied);
+        files = outcome.files;
         redo = {
           version: 1,
           sourceEntryId,
           targetEntryId: target.resolvedEntryId,
           targetLabel: target.label,
-          mode: "sandbox",
-          sandbox: { root: target.sandbox.root, rollbackTree: target.sandbox.tree, redoTree: restored.before, storeBase: target.sandbox.storeBase },
+          mode: "normal",
+          mutations: [...selected].reverse(),
+          fileGuards: outcome.fileGuards ?? [],
+          rootGuards: outcome.rootGuards ?? [],
           createdAt: Date.now(),
         };
-      } else {
-        preflightFileMutations(selected, "before", sandboxed, ctx.cwd, options.blobRoot);
-        const restoreIo = { fsync: false, preverified: true, knownDirs: new Set<string>() };
-        try {
-          for (const mutation of selected) {
-            const outcome = await applyMutation(pi, mutation, "before", sandboxed, ctx.cwd, options.blobRoot, extraStores, applied, restoreIo);
-            files += outcome.files;
-          }
-          redo = {
-            version: 1,
-            sourceEntryId,
-            targetEntryId: target.resolvedEntryId,
-            targetLabel: target.label,
-            mode: "normal",
-            mutations: [...selected].reverse(),
-            ...await captureRedoGuards(pi, selected, options.blobRoot, extraStores),
-            createdAt: Date.now(),
-          };
-        } catch (error) {
-          await undoApplied(pi, applied, options.blobRoot, extraStores, (message) => notify(ctx, message));
-          throw error;
-        }
+      } catch (error) {
+        await undoApplied(pi, applied, options.blobRoot, extraStores, (message) => notify(ctx, message));
+        throw error;
       }
 
       let result;
@@ -1241,11 +1437,11 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
           label: `rollback-${target.label}`,
         });
       } catch (error) {
-        await restoreAfterNavigateAbort(pi, ctx, sandboxBefore, target.sandbox, applied, options.blobRoot, extraStores);
+        await restoreAfterNavigateAbort(pi, ctx, applied, options.blobRoot, extraStores);
         throw error;
       }
       if (result.cancelled) {
-        await restoreAfterNavigateAbort(pi, ctx, sandboxBefore, target.sandbox, applied, options.blobRoot, extraStores);
+        await restoreAfterNavigateAbort(pi, ctx, applied, options.blobRoot, extraStores);
         publishRollbackResult({
           requestId: args.requestId,
           ok: false,
@@ -1256,6 +1452,7 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
         return;
       }
       background.afterRestore(ctx);
+      try { await packWatchDrainAsync(resolvedBlobRoot, ctx.sessionManager.getSessionId()); } catch {}
       publishRollbackResult({
         requestId: args.requestId,
         ok: true,
@@ -1316,43 +1513,28 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
       if (ctx.sessionManager.getLeafId() !== active.entryId) throw new Error("Redo unavailable because files changed after rollback");
       const redo = active.data;
       let files = 0;
-      let sandboxBefore: string | undefined;
       const applied: AppliedState[] = [];
 
-      if (redo.mode === "sandbox") {
-        if (!sandboxed || !redo.sandbox) throw new Error("Sandbox redo can only run inside its original sandbox workspace");
-        if (resolve(redo.sandbox.root) !== resolve(ctx.cwd)) throw new Error("Redo belongs to another sandbox workspace");
-        if (await capture(pi, redo.sandbox.root, redo.sandbox.storeBase, extraStores) !== redo.sandbox.rollbackTree) {
-          throw new Error("Redo unavailable because the sandbox workspace changed after rollback");
-        }
-        const restored = await restore(pi, redo.sandbox.root, redo.sandbox.redoTree, redo.sandbox.storeBase, extraStores);
-        files += restored.files;
-        sandboxBefore = restored.before;
-      } else {
-        await assertRedoGuards(pi, redo, options.blobRoot, extraStores);
-        preflightFileMutations(redo.mutations ?? [], "after", sandboxed, ctx.cwd, options.blobRoot);
-        const redoMutations = redo.mutations ?? [];
-        const redoIo = { fsync: false, preverified: true, knownDirs: new Set<string>() };
-        try {
-          for (const mutation of redoMutations) {
-            const outcome = await applyMutation(pi, mutation, "after", sandboxed, ctx.cwd, options.blobRoot, extraStores, applied, redoIo);
-            files += outcome.files;
-          }
-        } catch (error) {
-          await undoApplied(pi, applied, options.blobRoot, extraStores, (message) => notify(ctx, message));
-          throw error;
-        }
+      await assertRedoGuards(pi, redo, options.blobRoot, extraStores);
+      const redoMutations = redo.mutations ?? [];
+      try {
+        const outcome = await applyMutationsFast(pi, redoMutations, "after", options.blobRoot, extraStores, applied);
+        files = outcome.files;
+      } catch (error) {
+        await undoApplied(pi, applied, options.blobRoot, extraStores, (message) => notify(ctx, message));
+        throw error;
       }
+      try { await packWatchDrainAsync(resolvedBlobRoot, ctx.sessionManager.getSessionId()); } catch {}
 
       let result;
       try {
         result = await ctx.navigateTree(redo.sourceEntryId, { summarize: false });
       } catch (error) {
-        await restoreAfterNavigateAbort(pi, ctx, sandboxBefore, redo.sandbox, applied, options.blobRoot, extraStores);
+        await restoreAfterNavigateAbort(pi, ctx, applied, options.blobRoot, extraStores);
         throw error;
       }
       if (result.cancelled) {
-        await restoreAfterNavigateAbort(pi, ctx, sandboxBefore, redo.sandbox, applied, options.blobRoot, extraStores);
+        await restoreAfterNavigateAbort(pi, ctx, applied, options.blobRoot, extraStores);
         throw new Error("Redo cancelled");
       }
       const restoredResult = latestRollbackResult(activeEntries(ctx));
@@ -1403,7 +1585,7 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
         await flushPending(ctx);
         await captureExternalChanges(ctx, true);
         const finalLabel = label || `checkpoint-${compactTimestamp()}`;
-        const checkpoint = await saveCheckpoint(pi, ctx, finalLabel, sandboxed, labeledEntries);
+        const checkpoint = await saveCheckpoint(pi, ctx, finalLabel, labeledEntries);
         refreshNamedLabels(ctx);
         if (ctx.hasUI) ctx.ui.notify(checkpoint ? `Checkpoint saved: ${finalLabel}` : "No session entry to checkpoint", checkpoint ? "info" : "warning");
       } catch (error) {
@@ -1590,7 +1772,7 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
       await flushPending(ctx);
       await captureExternalChanges(ctx, true);
       const label = (params.label ?? "").trim() || `checkpoint-${compactTimestamp()}`;
-      const checkpoint = await saveCheckpoint(pi, ctx, label, sandboxed, labeledEntries);
+      const checkpoint = await saveCheckpoint(pi, ctx, label, labeledEntries);
       refreshNamedLabels(ctx);
       if (!checkpoint) return { content: [{ type: "text", text: "No session entry to checkpoint." }], details: { saved: false } };
       return {

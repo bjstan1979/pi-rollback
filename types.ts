@@ -33,8 +33,7 @@ export interface Checkpoint {
   seq: number;
   label: string;
   createdAt: number;
-  mode: "normal" | "sandbox";
-  sandbox?: RootState;
+  mode: "normal";
 }
 
 export interface FileMutation {
@@ -109,11 +108,10 @@ export interface RedoRecord {
   sourceEntryId: string;
   targetEntryId: string;
   targetLabel: string;
-  mode: "normal" | "sandbox";
+  mode: "normal";
   mutations?: Mutation[];
   fileGuards?: Array<{ path: string; state: FileState }>;
   rootGuards?: RootState[];
-  sandbox?: { root: string; rollbackTree: string; redoTree: string; storeBase: string };
   createdAt: number;
 }
 

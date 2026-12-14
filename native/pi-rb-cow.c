@@ -49,10 +49,13 @@
 #include <dirent.h>
 #include <time.h>
 #include <unistd.h>
-#include <dlfcn.h>
+#include <pthread.h>
 #ifndef FICLONE
 #define FICLONE _IOW(0x94, 9, int)
 #endif
+
+#include "pi-rb-pack.h"
+#include "pi-rb-daemon.h"
 
 #if defined(__x86_64__)
 #define PI_AUDIT_ARCH AUDIT_ARCH_X86_64
@@ -92,197 +95,6 @@
 #define MAGIC_AFS   0x5346414FUL
 #define MAGIC_NCP   0x564CUL
 
-/* -------------------- Built-in SHA-256 -------------------- */
-
-typedef struct {
-    uint32_t state[8];
-    uint64_t bitlen;
-    uint8_t data[64];
-    size_t datalen;
-} sha256_ctx;
-
-static const uint32_t SHA256_K[64] = {
-    0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
-    0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
-    0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
-    0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
-    0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
-    0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
-    0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
-    0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2
-};
-
-static inline uint32_t rotr32(uint32_t x, uint32_t n) {
-    return (x >> n) | (x << (32 - n));
-}
-
-static void sha256_transform(sha256_ctx *ctx, const uint8_t data[64]) {
-    uint32_t m[64];
-    for (int i = 0; i < 16; ++i) {
-        m[i] = ((uint32_t)data[i * 4] << 24) | ((uint32_t)data[i * 4 + 1] << 16) |
-               ((uint32_t)data[i * 4 + 2] << 8) | ((uint32_t)data[i * 4 + 3]);
-    }
-    for (int i = 16; i < 64; ++i) {
-        uint32_t s0 = rotr32(m[i - 15], 7) ^ rotr32(m[i - 15], 18) ^ (m[i - 15] >> 3);
-        uint32_t s1 = rotr32(m[i - 2], 17) ^ rotr32(m[i - 2], 19) ^ (m[i - 2] >> 10);
-        m[i] = m[i - 16] + s0 + m[i - 7] + s1;
-    }
-    uint32_t a = ctx->state[0], b = ctx->state[1], c = ctx->state[2], d = ctx->state[3];
-    uint32_t e = ctx->state[4], f = ctx->state[5], g = ctx->state[6], h = ctx->state[7];
-    for (int i = 0; i < 64; ++i) {
-        uint32_t S1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25);
-        uint32_t ch = (e & f) ^ ((~e) & g);
-        uint32_t t1 = h + S1 + ch + SHA256_K[i] + m[i];
-        uint32_t S0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22);
-        uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
-        uint32_t t2 = S0 + maj;
-        h = g; g = f; f = e; e = d + t1;
-        d = c; c = b; b = a; a = t1 + t2;
-    }
-    ctx->state[0] += a; ctx->state[1] += b; ctx->state[2] += c; ctx->state[3] += d;
-    ctx->state[4] += e; ctx->state[5] += f; ctx->state[6] += g; ctx->state[7] += h;
-}
-
-static void sha256_init(sha256_ctx *ctx) {
-    ctx->datalen = 0;
-    ctx->bitlen = 0;
-    ctx->state[0] = 0x6a09e667; ctx->state[1] = 0xbb67ae85;
-    ctx->state[2] = 0x3c6ef372; ctx->state[3] = 0xa54ff53a;
-    ctx->state[4] = 0x510e527f; ctx->state[5] = 0x9b05688c;
-    ctx->state[6] = 0x1f83d9ab; ctx->state[7] = 0x5be0cd19;
-}
-
-static void sha256_update(sha256_ctx *ctx, const uint8_t *data, size_t len) {
-    for (size_t i = 0; i < len; ++i) {
-        ctx->data[ctx->datalen++] = data[i];
-        if (ctx->datalen == 64) {
-            sha256_transform(ctx, ctx->data);
-            ctx->bitlen += 512;
-            ctx->datalen = 0;
-        }
-    }
-}
-
-static void sha256_final_hex(sha256_ctx *ctx, char out_hex[65]) {
-    size_t i = ctx->datalen;
-    if (ctx->datalen < 56) {
-        ctx->data[i++] = 0x80;
-        while (i < 56) ctx->data[i++] = 0x00;
-    } else {
-        ctx->data[i++] = 0x80;
-        while (i < 64) ctx->data[i++] = 0x00;
-        sha256_transform(ctx, ctx->data);
-        memset(ctx->data, 0, 56);
-    }
-    ctx->bitlen += (uint64_t)ctx->datalen * 8;
-    for (int j = 0; j < 8; ++j) {
-        ctx->data[63 - j] = (uint8_t)(ctx->bitlen >> (j * 8));
-    }
-    sha256_transform(ctx, ctx->data);
-    static const char hex[] = "0123456789abcdef";
-    for (int j = 0; j < 8; ++j) {
-        uint32_t v = ctx->state[j];
-        out_hex[j * 8 + 0] = hex[(v >> 28) & 0xf];
-        out_hex[j * 8 + 1] = hex[(v >> 24) & 0xf];
-        out_hex[j * 8 + 2] = hex[(v >> 20) & 0xf];
-        out_hex[j * 8 + 3] = hex[(v >> 16) & 0xf];
-        out_hex[j * 8 + 4] = hex[(v >> 12) & 0xf];
-        out_hex[j * 8 + 5] = hex[(v >> 8) & 0xf];
-        out_hex[j * 8 + 6] = hex[(v >> 4) & 0xf];
-        out_hex[j * 8 + 7] = hex[v & 0xf];
-    }
-    out_hex[64] = '\0';
-}
-
-/* Optional hardware-accelerated SHA-256 via libcrypto (SHA-NI / AVX2) with zero-dep fallback */
-typedef void *(*evp_ctx_new_fn)(void);
-typedef void (*evp_ctx_free_fn)(void *);
-typedef const void *(*evp_sha256_fn)(void);
-typedef int (*evp_init_fn)(void *, const void *, void *);
-typedef int (*evp_update_fn)(void *, const void *, size_t);
-typedef int (*evp_final_fn)(void *, unsigned char *, unsigned int *);
-
-static struct {
-    bool initialized;
-    bool available;
-    evp_ctx_new_fn ctx_new;
-    evp_ctx_free_fn ctx_free;
-    evp_sha256_fn sha256_md;
-    evp_init_fn init_ex;
-    evp_update_fn update;
-    evp_final_fn final_ex;
-    const void *md;
-    void *reusable_ctx;
-    bool ficlone_unsupported;
-} G_EVP;
-
-static void init_fast_sha256(void) {
-    if (G_EVP.initialized) return;
-    G_EVP.initialized = true;
-    void *h = dlopen("libcrypto.so.3", RTLD_LAZY | RTLD_LOCAL);
-    if (!h) h = dlopen("libcrypto.so.1.1", RTLD_LAZY | RTLD_LOCAL);
-    if (!h) return;
-    G_EVP.ctx_new = (evp_ctx_new_fn)dlsym(h, "EVP_MD_CTX_new");
-    G_EVP.ctx_free = (evp_ctx_free_fn)dlsym(h, "EVP_MD_CTX_free");
-    G_EVP.sha256_md = (evp_sha256_fn)dlsym(h, "EVP_sha256");
-    G_EVP.init_ex = (evp_init_fn)dlsym(h, "EVP_DigestInit_ex");
-    G_EVP.update = (evp_update_fn)dlsym(h, "EVP_DigestUpdate");
-    G_EVP.final_ex = (evp_final_fn)dlsym(h, "EVP_DigestFinal_ex");
-    if (G_EVP.ctx_new && G_EVP.ctx_free && G_EVP.sha256_md && G_EVP.init_ex && G_EVP.update && G_EVP.final_ex) {
-        G_EVP.md = G_EVP.sha256_md();
-        if (G_EVP.md) {
-            G_EVP.reusable_ctx = G_EVP.ctx_new();
-            if (G_EVP.reusable_ctx) {
-                G_EVP.available = true;
-                return;
-            }
-        }
-    }
-    dlclose(h);
-}
-
-typedef struct {
-    void *evp;
-    sha256_ctx fallback;
-} fast_sha256_ctx;
-
-static void fast_sha256_init(fast_sha256_ctx *ctx) {
-    ctx->evp = NULL;
-    if (!G_EVP.initialized) init_fast_sha256();
-    if (G_EVP.available && G_EVP.reusable_ctx && G_EVP.init_ex(G_EVP.reusable_ctx, G_EVP.md, NULL) == 1) {
-        ctx->evp = G_EVP.reusable_ctx;
-        return;
-    }
-    sha256_init(&ctx->fallback);
-}
-
-static bool fast_sha256_update(fast_sha256_ctx *ctx, const uint8_t *data, size_t len) {
-    if (ctx->evp) {
-        return G_EVP.update(ctx->evp, data, len) == 1;
-    }
-    sha256_update(&ctx->fallback, data, len);
-    return true;
-}
-
-static bool fast_sha256_final_hex(fast_sha256_ctx *ctx, char out_hex[65]) {
-    if (ctx->evp) {
-        unsigned char digest[32];
-        unsigned int dlen = 0;
-        int ok = G_EVP.final_ex(ctx->evp, digest, &dlen);
-        ctx->evp = NULL;
-        if (ok != 1 || dlen != 32) return false;
-        static const char hex[] = "0123456789abcdef";
-        for (int i = 0; i < 32; ++i) {
-            out_hex[i * 2] = hex[digest[i] >> 4];
-            out_hex[i * 2 + 1] = hex[digest[i] & 0x0f];
-        }
-        out_hex[64] = '\0';
-        return true;
-    }
-    sha256_final_hex(&ctx->fallback, out_hex);
-    return true;
-}
-
 /* -------------------- Data Structures -------------------- */
 
 typedef enum {
@@ -297,6 +109,14 @@ typedef struct {
     char blob[65];
     unsigned int mode;
     char *symlink_target;
+    bool has_stat;
+    uint64_t dev;
+    uint64_t ino;
+    uint64_t size;
+    struct timespec mtim;
+    struct timespec ctim;
+    bool archive_pending;
+    bool archive_failed;
 } SnapshotRecord;
 
 typedef struct {
@@ -350,15 +170,62 @@ static bool strset_has(const StrSet *set, const char *s) {
     return false;
 }
 
-static void strset_clear(StrSet *set) {
-    if (!set->keys) return;
+static void strset_del(StrSet *set, const char *s) {
+    if (!set->keys || !s) return;
+    size_t idx = (size_t)(fnv1a(s) & (set->cap - 1));
+    while (set->keys[idx]) {
+        if (strcmp(set->keys[idx], s) == 0) {
+            free(set->keys[idx]);
+            set->keys[idx] = NULL;
+            set->len -= 1;
+            /* Backward-shift deletion to preserve probe chains */
+            size_t hole = idx;
+            size_t cur = (idx + 1) & (set->cap - 1);
+            while (set->keys[cur]) {
+                size_t ideal = (size_t)(fnv1a(set->keys[cur]) & (set->cap - 1));
+                if ((cur > hole && (ideal <= hole || ideal > cur)) ||
+                    (cur < hole && (ideal <= hole && ideal > cur))) {
+                    set->keys[hole] = set->keys[cur];
+                    set->keys[cur] = NULL;
+                    hole = cur;
+                }
+                cur = (cur + 1) & (set->cap - 1);
+            }
+            return;
+        }
+        idx = (idx + 1) & (set->cap - 1);
+    }
+}
+
+static void strset_clear_prefix(StrSet *set, const char *prefix) {
+    if (!set->keys || !prefix || set->len == 0) return;
+    size_t plen = strlen(prefix);
+    bool removed_any = false;
     for (size_t i = 0; i < set->cap; ++i) {
-        if (set->keys[i]) {
+        if (!set->keys[i]) continue;
+        const char *k = set->keys[i];
+        if (strncmp(k, prefix, plen) == 0 && (k[plen] == '\0' || k[plen] == '/')) {
             free(set->keys[i]);
             set->keys[i] = NULL;
+            set->len -= 1;
+            removed_any = true;
         }
     }
-    set->len = 0;
+    if (removed_any) {
+        /* Rehash cleanly when prefix entries were pruned */
+        size_t cap = set->cap;
+        char **old = set->keys;
+        set->keys = calloc(cap, sizeof(char *));
+        set->len = 0;
+        for (size_t i = 0; i < cap; ++i) {
+            if (!old[i]) continue;
+            size_t idx = (size_t)(fnv1a(old[i]) & (cap - 1));
+            while (set->keys[idx]) idx = (idx + 1) & (cap - 1);
+            set->keys[idx] = old[i];
+            set->len += 1;
+        }
+        free(old);
+    }
 }
 
 static bool strset_add(StrSet *set, const char *s) {
@@ -372,6 +239,26 @@ static bool strset_add(StrSet *set, const char *s) {
     set->len += 1;
     return true;
 }
+
+/* -------------------- Dev->NetFS Cache & Async Archive Pool -------------------- */
+
+typedef struct {
+    bool used;
+    uint64_t dev;
+    bool is_netfs;
+    char mount_hint[PATH_MAX];
+} NetFsSlot;
+
+typedef struct ArchiveTask {
+    size_t rec_idx;
+    uint8_t *mem_buf;
+    size_t mem_len;
+    int staging_fd;
+    struct ArchiveTask *next;
+} ArchiveTask;
+
+#define ARCHIVE_MAX_QUEUED_BYTES (256ULL * 1024ULL * 1024ULL)
+#define ARCHIVE_MAX_QUEUED_FDS   256
 
 /* -------------------- Global Supervisor State -------------------- */
 
@@ -387,13 +274,19 @@ static struct {
     uint64_t max_file_bytes;
     uint64_t max_files;
     uint64_t max_bytes;
+    uint64_t soft_file_threshold;
     bool has_drop_id;
     uid_t drop_uid;
     gid_t drop_gid;
+    bool ficlone_unsupported;
 
     char **ignores;
     size_t ignore_count;
     size_t ignore_cap;
+
+    char **soft_ignores;
+    size_t soft_ignore_count;
+    size_t soft_ignore_cap;
 
     StrSet seen_paths;
     StrSet seen_abs_raw;
@@ -403,6 +296,8 @@ static struct {
     SnapshotRecord *records;
     size_t record_count;
     size_t record_cap;
+    pthread_mutex_t records_mu;
+    pthread_mutex_t gap_mu;
 
     char **created_dirs;
     size_t created_dir_count;
@@ -418,6 +313,22 @@ static struct {
     char bulk_reason[32];
     uint64_t bulk_limit;
     uint64_t temp_seq;
+
+    PiPackStore pack;
+    char staging_dir[PATH_MAX];
+    NetFsSlot netfs_cache[256];
+
+    pthread_t *archive_threads;
+    size_t archive_thread_count;
+    pthread_mutex_t queue_mu;
+    pthread_cond_t queue_not_empty;
+    pthread_cond_t queue_not_full;
+    ArchiveTask *q_head;
+    ArchiveTask *q_tail;
+    uint64_t queued_bytes;
+    size_t queued_fds;
+    bool queue_stop;
+    bool pool_started;
 } G;
 
 static volatile sig_atomic_t g_child_pid = -1;
@@ -484,10 +395,42 @@ static void journal_event(const char *kind, const char *value, const SnapshotRec
     if (fflush(fp) || ferror(fp)) _exit(125);
 }
 
+static void add_soft_ignore(const char *comp) {
+    if (!comp || !*comp) return;
+    if (G.soft_ignore_count == G.soft_ignore_cap) {
+        G.soft_ignore_cap = G.soft_ignore_cap ? G.soft_ignore_cap * 2 : 16;
+        G.soft_ignores = realloc(G.soft_ignores, G.soft_ignore_cap * sizeof(char *));
+    }
+    G.soft_ignores[G.soft_ignore_count++] = strdup(comp);
+}
+
+static bool is_soft_ignored_path(const char *path) {
+    if (!path || G.soft_ignore_count == 0) return false;
+    const char *p = path;
+    while (*p) {
+        while (*p == '/') ++p;
+        if (!*p) break;
+        const char *end = strchr(p, '/');
+        size_t len = end ? (size_t)(end - p) : strlen(p);
+        for (size_t i = 0; i < G.soft_ignore_count; ++i) {
+            if (strlen(G.soft_ignores[i]) == len && memcmp(p, G.soft_ignores[i], len) == 0) {
+                return true;
+            }
+        }
+        if (!end) break;
+        p = end;
+    }
+    return false;
+}
+
 static void record_gap(const char *reason, const char *detail) {
     char key[PATH_MAX + 64];
     snprintf(key, sizeof(key), "%s:%s", reason, detail);
-    if (!strset_add(&G.gap_dedup, key)) return;
+    pthread_mutex_lock(&G.gap_mu);
+    if (!strset_add(&G.gap_dedup, key)) {
+        pthread_mutex_unlock(&G.gap_mu);
+        return;
+    }
     if (G.gap_count == G.gap_cap) {
         G.gap_cap = G.gap_cap ? G.gap_cap * 2 : 16;
         G.gaps = realloc(G.gaps, G.gap_cap * sizeof(GapRecord));
@@ -496,6 +439,7 @@ static void record_gap(const char *reason, const char *detail) {
     G.gaps[G.gap_count].detail = strdup(detail);
     G.gap_count += 1;
     journal_event("gap", detail, NULL);
+    pthread_mutex_unlock(&G.gap_mu);
 }
 
 static void record_created_dir(const char *path) {
@@ -508,22 +452,40 @@ static void record_created_dir(const char *path) {
     journal_event("dir", path, NULL);
 }
 
-static void push_snapshot(const char *path, FileStateKind kind, const char *blob, unsigned int mode, const char *symlink_target) {
+static size_t push_snapshot(
+    const char *path,
+    FileStateKind kind,
+    const char *blob,
+    unsigned int mode,
+    const char *symlink_target,
+    const struct stat *st,
+    bool archive_pending
+) {
+    pthread_mutex_lock(&G.records_mu);
     if (G.record_count == G.record_cap) {
         G.record_cap = G.record_cap ? G.record_cap * 2 : 64;
         G.records = realloc(G.records, G.record_cap * sizeof(SnapshotRecord));
     }
-    SnapshotRecord *rec = &G.records[G.record_count++];
+    size_t idx = G.record_count++;
+    SnapshotRecord *rec = &G.records[idx];
+    memset(rec, 0, sizeof(*rec));
     rec->path = strdup(path);
     rec->kind = kind;
-    if (blob) {
-        memcpy(rec->blob, blob, 65);
-    } else {
-        rec->blob[0] = '\0';
-    }
+    if (blob) memcpy(rec->blob, blob, 65);
     rec->mode = mode;
     rec->symlink_target = symlink_target ? strdup(symlink_target) : NULL;
-    journal_event(NULL, NULL, rec);
+    if (st && kind == STATE_FILE) {
+        rec->has_stat = true;
+        rec->dev = (uint64_t)st->st_dev;
+        rec->ino = (uint64_t)st->st_ino;
+        rec->size = (uint64_t)st->st_size;
+        rec->mtim = st->st_mtim;
+        rec->ctim = st->st_ctim;
+    }
+    rec->archive_pending = archive_pending;
+    if (!archive_pending) journal_event(NULL, NULL, rec);
+    pthread_mutex_unlock(&G.records_mu);
+    return idx;
 }
 
 /* -------------------- Filesystem & Blob Helpers -------------------- */
@@ -569,8 +531,19 @@ static bool is_network_fs_type(unsigned long ftype) {
     }
 }
 
-/* Check if path (or its nearest existing ancestor) resides on a network mount. */
+/* Check if path (or its nearest existing ancestor) resides on a network mount (cached by st_dev). */
 static bool check_network_mount(const char *path, char *mount_hint, size_t hint_sz) {
+    struct stat st;
+    if (lstat(path, &st) == 0) {
+        uint64_t dev = (uint64_t)st.st_dev;
+        size_t slot = (size_t)(dev * 2654435761ULL) & 255U;
+        if (G.netfs_cache[slot].used && G.netfs_cache[slot].dev == dev) {
+            if (!G.netfs_cache[slot].is_netfs) return false;
+            snprintf(mount_hint, hint_sz, "%s", G.netfs_cache[slot].mount_hint);
+            return true;
+        }
+    }
+
     char cur[PATH_MAX];
     snprintf(cur, sizeof(cur), "%s", path);
     struct statfs sfs;
@@ -584,7 +557,18 @@ static bool check_network_mount(const char *path, char *mount_hint, size_t hint_
         }
         *slash = '\0';
     }
-    if (!is_network_fs_type((unsigned long)sfs.f_type)) return false;
+    bool is_net = is_network_fs_type((unsigned long)sfs.f_type);
+    struct stat cst;
+    if (!is_net && lstat(cur, &cst) == 0) {
+        uint64_t dev = (uint64_t)cst.st_dev;
+        size_t slot = (size_t)(dev * 2654435761ULL) & 255U;
+        G.netfs_cache[slot].used = true;
+        G.netfs_cache[slot].dev = dev;
+        G.netfs_cache[slot].is_netfs = false;
+        G.netfs_cache[slot].mount_hint[0] = '\0';
+        return false;
+    }
+    if (!is_net) return false;
 
     /* Find shallowest directory still on the same network filesystem for readable gap label */
     char top[PATH_MAX];
@@ -599,115 +583,142 @@ static bool check_network_mount(const char *path, char *mount_hint, size_t hint_
         if (statfs(parent, &parent_sfs) != 0 || parent_sfs.f_type != sfs.f_type) break;
         snprintf(top, sizeof(top), "%s", parent);
     }
+    if (lstat(cur, &cst) == 0) {
+        uint64_t dev = (uint64_t)cst.st_dev;
+        size_t slot = (size_t)(dev * 2654435761ULL) & 255U;
+        G.netfs_cache[slot].used = true;
+        G.netfs_cache[slot].dev = dev;
+        G.netfs_cache[slot].is_netfs = true;
+        snprintf(G.netfs_cache[slot].mount_hint, sizeof(G.netfs_cache[slot].mount_hint), "%s", top);
+    }
     snprintf(mount_hint, hint_sz, "%s", top);
     return true;
 }
 
-static bool store_file_blob(const char *src_path, uint64_t expected_size, char out_hex[65]) {
-    int in_fd = open(src_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-    if (in_fd < 0) return false;
+static bool store_file_to_pack_sync(const char *src_path, char out_hex[65]) {
+    int fd = open(src_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return false;
+    uint64_t got = 0;
+    bool ok = pi_pack_put_fd(&G.pack, fd, G.max_file_bytes, &got, out_hex);
+    close(fd);
+    return ok;
+}
 
-    char tmp_path[PATH_MAX];
-    G.temp_seq += 1;
-    snprintf(tmp_path, sizeof(tmp_path), "%s/.cow-tmp-%d-%llu",
-             G.blob_root, (int)getpid(), (unsigned long long)G.temp_seq);
+/* -------------------- Async Archive Worker Pool -------------------- */
 
-    int out_fd = open(tmp_path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
-    if (out_fd < 0) {
-        close(in_fd);
-        return false;
-    }
-
-    static uint8_t buf[262144];
-    bool cloned = false;
-    if (!G_EVP.ficlone_unsupported && expected_size >= 65536) {
-        struct stat in_st, out_st;
-        if (fstat(in_fd, &in_st) == 0 && fstat(out_fd, &out_st) == 0 && in_st.st_dev == out_st.st_dev) {
-            if (ioctl(out_fd, FICLONE, in_fd) == 0) {
-                cloned = true;
-            } else if (errno == EOPNOTSUPP || errno == EINVAL || errno == ENOTTY) {
-                G_EVP.ficlone_unsupported = true;
-            }
-        }
-    }
-    int hash_fd = cloned ? out_fd : in_fd;
-    if (cloned && lseek(out_fd, 0, SEEK_SET) != 0) {
-        close(in_fd);
-        close(out_fd);
-        unlink(tmp_path);
-        return false;
-    }
-
-    fast_sha256_ctx ctx;
-    fast_sha256_init(&ctx);
-    uint64_t total = 0;
-    bool ok = true;
+static void *archive_worker_main(void *arg) {
+    (void)arg;
     for (;;) {
-        ssize_t n = read(hash_fd, buf, sizeof(buf));
-        if (n == 0) break;
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            ok = false;
+        pthread_mutex_lock(&G.queue_mu);
+        while (!G.q_head && !G.queue_stop) {
+            pthread_cond_wait(&G.queue_not_empty, &G.queue_mu);
+        }
+        if (!G.q_head && G.queue_stop) {
+            pthread_mutex_unlock(&G.queue_mu);
             break;
         }
-        total += (uint64_t)n;
-        if (G.max_file_bytes > 0 && total > G.max_file_bytes) {
-            ok = false;
-            break;
+        ArchiveTask *task = G.q_head;
+        G.q_head = task->next;
+        if (!G.q_head) G.q_tail = NULL;
+        if (task->mem_buf) {
+            G.queued_bytes = (G.queued_bytes >= task->mem_len) ? (G.queued_bytes - task->mem_len) : 0;
         }
-        if (!fast_sha256_update(&ctx, buf, (size_t)n)) {
-            ok = false;
-            break;
+        if (task->staging_fd >= 0) {
+            if (G.queued_fds > 0) G.queued_fds -= 1;
         }
-        if (!cloned) {
-            size_t written = 0;
-            while (written < (size_t)n) {
-                ssize_t w = write(out_fd, buf + written, (size_t)n - written);
-                if (w < 0) {
-                    if (errno == EINTR) continue;
-                    ok = false;
-                    break;
-                }
-                written += (size_t)w;
-            }
-            if (!ok) break;
-        }
-    }
-    close(in_fd);
-    if (G.has_drop_id && geteuid() == 0) {
-        if (fchown(out_fd, G.drop_uid, G.drop_gid) != 0) { /* best effort */ }
-    }
-    close(out_fd);
+        pthread_cond_signal(&G.queue_not_full);
+        pthread_mutex_unlock(&G.queue_mu);
 
-    if (!ok || !fast_sha256_final_hex(&ctx, out_hex)) {
-        unlink(tmp_path);
-        return false;
-    }
-    (void)expected_size;
-
-    char shard_dir[PATH_MAX];
-    char dest_path[PATH_MAX];
-    snprintf(shard_dir, sizeof(shard_dir), "%s/%.2s", G.blob_root, out_hex);
-    mkdir_p(shard_dir, 0700);
-    snprintf(dest_path, sizeof(dest_path), "%s/%.2s/%s", G.blob_root, out_hex, out_hex + 2);
-
-    struct stat dst_st;
-    if (lstat(dest_path, &dst_st) == 0 && S_ISREG(dst_st.st_mode) && (uint64_t)dst_st.st_size == total) {
-        unlink(tmp_path);
-        /* Refresh mtime if older than 1 hour so blob GC knows it's active */
-        struct timespec now;
-        clock_gettime(CLOCK_REALTIME, &now);
-        if (now.tv_sec - dst_st.st_mtim.tv_sec > 3600) {
-            utimensat(AT_FDCWD, dest_path, NULL, AT_SYMLINK_NOFOLLOW);
+        char digest[65];
+        bool ok = false;
+        if (task->mem_buf != NULL || task->staging_fd < 0) {
+            ok = pi_pack_put_buffer(&G.pack, task->mem_buf ? task->mem_buf : (const uint8_t *)"", task->mem_len, digest);
+            free(task->mem_buf);
+        } else {
+            uint64_t got = 0;
+            ok = pi_pack_put_fd(&G.pack, task->staging_fd, G.max_file_bytes, &got, digest);
+            close(task->staging_fd);
         }
-        return true;
+
+        pthread_mutex_lock(&G.records_mu);
+        SnapshotRecord *rec = &G.records[task->rec_idx];
+        if (ok) {
+            memcpy(rec->blob, digest, 65);
+        } else {
+            rec->archive_failed = true;
+        }
+        rec->archive_pending = false;
+        pthread_mutex_unlock(&G.records_mu);
+        free(task);
     }
-    if (rename(tmp_path, dest_path) != 0) {
-        unlink(tmp_path);
-        return false;
+    return NULL;
+}
+
+static void ensure_archive_pool_started(void) {
+    if (G.pool_started) return;
+    G.pool_started = true;
+    pthread_mutex_init(&G.queue_mu, NULL);
+    pthread_cond_init(&G.queue_not_empty, NULL);
+    pthread_cond_init(&G.queue_not_full, NULL);
+    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    size_t nt = (ncpu > 0 && ncpu < 8) ? (size_t)ncpu : 8;
+    if (nt < 2) nt = 2;
+    G.archive_thread_count = nt;
+    G.archive_threads = calloc(nt, sizeof(pthread_t));
+    for (size_t i = 0; i < nt; ++i) {
+        pthread_create(&G.archive_threads[i], NULL, archive_worker_main, NULL);
     }
-    maybe_chown(dest_path);
-    return true;
+}
+
+static void enqueue_archive_task(size_t rec_idx, uint8_t *mem_buf, size_t mem_len, int staging_fd) {
+    ensure_archive_pool_started();
+    ArchiveTask *task = malloc(sizeof(ArchiveTask));
+    if (!task) {
+        free(mem_buf);
+        if (staging_fd >= 0) close(staging_fd);
+        pthread_mutex_lock(&G.records_mu);
+        G.records[rec_idx].archive_failed = true;
+        G.records[rec_idx].archive_pending = false;
+        pthread_mutex_unlock(&G.records_mu);
+        return;
+    }
+    task->rec_idx = rec_idx;
+    task->mem_buf = mem_buf;
+    task->mem_len = mem_len;
+    task->staging_fd = staging_fd;
+    task->next = NULL;
+
+    pthread_mutex_lock(&G.queue_mu);
+    while ((mem_buf && G.queued_bytes + mem_len > ARCHIVE_MAX_QUEUED_BYTES && G.q_head != NULL) ||
+           (staging_fd >= 0 && G.queued_fds >= ARCHIVE_MAX_QUEUED_FDS)) {
+        pthread_cond_wait(&G.queue_not_full, &G.queue_mu);
+    }
+    if (G.q_tail) G.q_tail->next = task;
+    else G.q_head = task;
+    G.q_tail = task;
+    if (mem_buf) G.queued_bytes += mem_len;
+    if (staging_fd >= 0) G.queued_fds += 1;
+    pthread_cond_signal(&G.queue_not_empty);
+    pthread_mutex_unlock(&G.queue_mu);
+}
+
+static void drain_archive_pool(void) {
+    if (!G.pool_started) return;
+    pthread_mutex_lock(&G.queue_mu);
+    G.queue_stop = true;
+    pthread_cond_broadcast(&G.queue_not_empty);
+    pthread_mutex_unlock(&G.queue_mu);
+    for (size_t i = 0; i < G.archive_thread_count; ++i) {
+        pthread_join(G.archive_threads[i], NULL);
+    }
+    free(G.archive_threads);
+    G.archive_threads = NULL;
+    G.archive_thread_count = 0;
+    G.pool_started = false;
+    G.queue_stop = false;
+    pthread_cond_destroy(&G.queue_not_empty);
+    pthread_cond_destroy(&G.queue_not_full);
+    pthread_mutex_destroy(&G.queue_mu);
 }
 
 static void format_size_limit(uint64_t bytes, char *out, size_t out_sz) {
@@ -754,6 +765,14 @@ static void snapshot_path_before(const char *path) {
     if (is_ignored_path(path)) return;
     if (strset_has(&G.seen_paths, path)) return;
 
+    /* Tiered degradation: once soft threshold is reached, skip rebuildable artifact paths
+     * instead of tripping global bulk_bypass across user source files. */
+    if (!G.journal && G.soft_file_threshold > 0 && G.snapshotted_files >= G.soft_file_threshold && is_soft_ignored_path(path)) {
+        strset_add(&G.seen_paths, path);
+        record_gap("bulk-cap", "skipped rebuildable artifacts after soft file threshold");
+        return;
+    }
+
     char mount_hint[PATH_MAX];
     if (check_network_mount(path, mount_hint, sizeof(mount_hint))) {
         strset_add(&G.seen_paths, path);
@@ -768,7 +787,7 @@ static void snapshot_path_before(const char *path) {
         if (errno == ENOENT || errno == ENOTDIR) {
             strset_add(&G.seen_paths, path);
             if (check_bulk_cap(0)) return;
-            push_snapshot(path, STATE_MISSING, NULL, 0, NULL);
+            push_snapshot(path, STATE_MISSING, NULL, 0, NULL, NULL, false);
         } else if (G.journal) record_gap("stat-failed", path);
         return;
     }
@@ -780,7 +799,7 @@ static void snapshot_path_before(const char *path) {
         target[n] = '\0';
         strset_add(&G.seen_paths, path);
         if (check_bulk_cap(0)) return;
-        push_snapshot(path, STATE_SYMLINK, NULL, 0, target);
+        push_snapshot(path, STATE_SYMLINK, NULL, 0, target, NULL, false);
         return;
     }
 
@@ -799,10 +818,103 @@ static void snapshot_path_before(const char *path) {
         }
         strset_add(&G.seen_paths, path);
         if (check_bulk_cap(fsz)) return;
-        char digest[65];
-        if (store_file_blob(path, fsz, digest)) {
-            push_snapshot(path, STATE_FILE, digest, (unsigned int)(st.st_mode & 0777), NULL);
-        } else if (G.journal) record_gap("blob-failed", path);
+
+        if (G.journal) {
+            char digest[65];
+            if (store_file_to_pack_sync(path, digest)) {
+                push_snapshot(path, STATE_FILE, digest, (unsigned int)(st.st_mode & 0777), NULL, &st, false);
+            } else {
+                record_gap("blob-failed", path);
+            }
+            return;
+        }
+
+        int in_fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        if (in_fd < 0) return;
+
+        if (fsz < PI_PACK_CHUNK_THRESHOLD) {
+            size_t sz = (size_t)fsz;
+            uint8_t *buf = sz > 0 ? malloc(sz) : NULL;
+            if (sz > 0 && !buf) { close(in_fd); return; }
+            size_t got = 0;
+            bool r_ok = true;
+            while (got < sz) {
+                ssize_t r = read(in_fd, buf + got, sz - got);
+                if (r == 0) break;
+                if (r < 0) {
+                    if (errno == EINTR) continue;
+                    r_ok = false;
+                    break;
+                }
+                got += (size_t)r;
+            }
+            close(in_fd);
+            if (!r_ok) { free(buf); return; }
+            size_t idx = push_snapshot(path, STATE_FILE, NULL, (unsigned int)(st.st_mode & 0777), NULL, &st, true);
+            enqueue_archive_task(idx, buf, got, -1);
+            return;
+        }
+
+        /* Large file (>= 4 MiB): copy_file_range / FICLONE into unlinked staging fd then release tracee immediately */
+        G.temp_seq += 1;
+        char stg[PATH_MAX];
+        char sname[64];
+        snprintf(sname, sizeof(sname), ".stg-%d-%llu", (int)getpid(), (unsigned long long)G.temp_seq);
+        if (!pi_pack_join2(G.staging_dir, sname, stg, sizeof(stg))) {
+            close(in_fd);
+            return;
+        }
+        int out_fd = open(stg, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+        unlink(stg);
+        if (out_fd < 0) { close(in_fd); return; }
+
+        bool cloned = false;
+        if (!G.ficlone_unsupported) {
+            struct stat out_st;
+            if (fstat(out_fd, &out_st) == 0 && st.st_dev == out_st.st_dev) {
+                if (ioctl(out_fd, FICLONE, in_fd) == 0) {
+                    cloned = true;
+                } else if (errno == EOPNOTSUPP || errno == EINVAL || errno == ENOTTY) {
+                    G.ficlone_unsupported = true;
+                }
+            }
+        }
+        bool copy_ok = cloned;
+        if (!cloned) {
+            off_t off_in = 0, off_out = 0;
+            uint64_t rem = fsz;
+            copy_ok = true;
+            while (rem > 0) {
+                size_t step = rem > (64ULL * 1024ULL * 1024ULL) ? (64U * 1024U * 1024U) : (size_t)rem;
+                ssize_t n = copy_file_range(in_fd, &off_in, out_fd, &off_out, step, 0);
+                if (n < 0) {
+                    if (errno == EINTR) continue;
+                    if (errno == EXDEV || errno == ENOSYS || errno == EOPNOTSUPP) {
+                        /* Fallback regular read/write copy */
+                        uint8_t cbuf[262144];
+                        if (lseek(in_fd, off_in, SEEK_SET) != off_in || lseek(out_fd, off_out, SEEK_SET) != off_out) {
+                            copy_ok = false;
+                            break;
+                        }
+                        for (;;) {
+                            ssize_t r = read(in_fd, cbuf, sizeof(cbuf));
+                            if (r == 0) { rem = 0; break; }
+                            if (r < 0) { if (errno == EINTR) continue; copy_ok = false; break; }
+                            if (!pi_pack_write_all(out_fd, cbuf, (size_t)r)) { copy_ok = false; break; }
+                        }
+                    } else {
+                        copy_ok = false;
+                    }
+                    break;
+                }
+                if (n == 0) break;
+                rem -= (uint64_t)n;
+            }
+        }
+        close(in_fd);
+        if (!copy_ok) { close(out_fd); return; }
+        size_t idx = push_snapshot(path, STATE_FILE, NULL, (unsigned int)(st.st_mode & 0777), NULL, &st, true);
+        enqueue_archive_task(idx, NULL, (size_t)fsz, out_fd);
         return;
     }
 
@@ -1096,20 +1208,22 @@ static void handle_syscall(int notif_fd, uint64_t id, pid_t pid, int nr, const u
         case __NR_unlink: {
             if (resolve_tracee_path(notif_fd, id, pid, AT_FDCWD, a[0], false, path, sizeof(path))) {
                 snapshot_path_before(path);
+                strset_del(&G.seen_abs_raw, path);
             }
-            if (G.seen_abs_raw.len > 0) strset_clear(&G.seen_abs_raw);
             return;
         }
 #endif
         case __NR_unlinkat: {
             if ((a[2] & AT_REMOVEDIR) != 0) {
-                if (G.seen_abs_raw.len > 0) strset_clear(&G.seen_abs_raw);
+                if (resolve_tracee_path(notif_fd, id, pid, (int)a[0], a[1], false, path, sizeof(path))) {
+                    strset_clear_prefix(&G.seen_abs_raw, path);
+                }
                 return; /* rmdir on empty dir */
             }
             if (resolve_tracee_path(notif_fd, id, pid, (int)a[0], a[1], false, path, sizeof(path))) {
                 snapshot_path_before(path);
+                strset_del(&G.seen_abs_raw, path);
             }
-            if (G.seen_abs_raw.len > 0) strset_clear(&G.seen_abs_raw);
             return;
         }
 #ifdef __NR_rename
@@ -1180,7 +1294,8 @@ static void handle_syscall(int notif_fd, uint64_t id, pid_t pid, int nr, const u
             } else if (got_new) {
                 snapshot_path_before(path2);
             }
-            if (G.seen_abs_raw.len > 0) strset_clear(&G.seen_abs_raw);
+            if (got_old) strset_clear_prefix(&G.seen_abs_raw, path);
+            if (got_new) strset_clear_prefix(&G.seen_abs_raw, path2);
             return;
         }
 #ifdef __NR_mkdir
@@ -1216,8 +1331,8 @@ static void handle_syscall(int notif_fd, uint64_t id, pid_t pid, int nr, const u
             if (nr == __NR_symlinkat) { dirfd = (int)a[1]; ptr = a[2]; }
             if (resolve_tracee_path(notif_fd, id, pid, dirfd, ptr, false, path, sizeof(path))) {
                 snapshot_path_before(path);
+                strset_del(&G.seen_abs_raw, path);
             }
-            if (G.seen_abs_raw.len > 0) strset_clear(&G.seen_abs_raw);
             return;
         }
 #ifdef __NR_link
@@ -1229,8 +1344,8 @@ static void handle_syscall(int notif_fd, uint64_t id, pid_t pid, int nr, const u
             if (nr == __NR_linkat) { dirfd = (int)a[2]; ptr = a[3]; }
             if (resolve_tracee_path(notif_fd, id, pid, dirfd, ptr, false, path, sizeof(path))) {
                 snapshot_path_before(path);
+                strset_del(&G.seen_abs_raw, path);
             }
-            if (G.seen_abs_raw.len > 0) strset_clear(&G.seen_abs_raw);
             return;
         }
         case __NR_truncate: {
@@ -1490,65 +1605,157 @@ static void write_before(FILE *fp, const SnapshotRecord *r) {
     }
 }
 
+typedef struct {
+    bool has_after;
+    bool skipped;
+    FileStateKind kind;
+    char blob[65];
+    unsigned int mode;
+    char *symlink_target;
+} AfterResult;
+
+typedef struct {
+    AfterResult *results;
+    size_t count;
+    size_t next_idx;
+    struct timespec now;
+    pthread_mutex_t mu;
+} AfterWork;
+
+static void *after_worker_main(void *arg) {
+    AfterWork *w = (AfterWork *)arg;
+    for (;;) {
+        pthread_mutex_lock(&w->mu);
+        size_t i = w->next_idx++;
+        pthread_mutex_unlock(&w->mu);
+        if (i >= w->count) break;
+
+        const SnapshotRecord *r = &G.records[i];
+        AfterResult *ar = &w->results[i];
+        ar->has_after = true;
+
+        struct stat ast;
+        if (lstat(r->path, &ast) != 0) {
+            if (errno == ENOENT || errno == ENOTDIR) {
+                ar->kind = STATE_MISSING;
+            } else {
+                ar->skipped = true;
+            }
+            continue;
+        }
+        if (S_ISLNK(ast.st_mode)) {
+            char atgt[PATH_MAX];
+            ssize_t an = readlink(r->path, atgt, sizeof(atgt) - 1);
+            if (an >= 0) {
+                atgt[an] = '\0';
+                ar->kind = STATE_SYMLINK;
+                ar->symlink_target = strdup(atgt);
+            } else {
+                ar->skipped = true;
+            }
+            continue;
+        }
+        if (S_ISREG(ast.st_mode)) {
+            uint64_t afsz = (uint64_t)ast.st_size;
+            if (G.max_file_bytes > 0 && afsz > G.max_file_bytes) {
+                const char *abase = strrchr(r->path, '/');
+                abase = abase ? abase + 1 : r->path;
+                char aszbuf[64];
+                format_size_limit(G.max_file_bytes, aszbuf, sizeof(aszbuf));
+                char adetail[PATH_MAX + 64];
+                snprintf(adetail, sizeof(adetail), "large file >%s (%s)", aszbuf, abase);
+                record_gap("large-file", adetail);
+                ar->skipped = true;
+                continue;
+            }
+            /* Fast stat match: skip re-reading files untouched since before-snapshot (outside 2s racy window). */
+            if (r->kind == STATE_FILE && r->has_stat && !r->archive_failed && r->blob[0] != '\0' &&
+                r->dev == (uint64_t)ast.st_dev && r->ino == (uint64_t)ast.st_ino && r->size == afsz &&
+                r->mtim.tv_sec == ast.st_mtim.tv_sec && r->mtim.tv_nsec == ast.st_mtim.tv_nsec &&
+                r->ctim.tv_sec == ast.st_ctim.tv_sec && r->ctim.tv_nsec == ast.st_ctim.tv_nsec &&
+                (w->now.tv_sec - ast.st_mtim.tv_sec) >= 2) {
+                ar->kind = STATE_FILE;
+                memcpy(ar->blob, r->blob, 65);
+                ar->mode = (unsigned int)(ast.st_mode & 0777);
+                continue;
+            }
+            if (store_file_to_pack_sync(r->path, ar->blob)) {
+                ar->kind = STATE_FILE;
+                ar->mode = (unsigned int)(ast.st_mode & 0777);
+            } else {
+                ar->skipped = true;
+            }
+            continue;
+        }
+        ar->skipped = true;
+    }
+    return NULL;
+}
+
 static bool write_report(void) {
+    drain_archive_pool();
     if (!G.report_path) return true;
+
+    AfterResult *afters = NULL;
+    if ((!g_got_signal || G.journal) && G.record_count > 0) {
+        afters = calloc(G.record_count, sizeof(AfterResult));
+        if (afters) {
+            AfterWork w = { .results = afters, .count = G.record_count, .next_idx = 0 };
+            clock_gettime(CLOCK_REALTIME, &w.now);
+            pthread_mutex_init(&w.mu, NULL);
+            long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+            size_t nt = (ncpu > 0 && ncpu < 8) ? (size_t)ncpu : 8;
+            if (G.record_count < nt) nt = G.record_count;
+            if (nt <= 1) {
+                after_worker_main(&w);
+            } else {
+                pthread_t *th = calloc(nt, sizeof(pthread_t));
+                for (size_t t = 0; t < nt; ++t) pthread_create(&th[t], NULL, after_worker_main, &w);
+                for (size_t t = 0; t < nt; ++t) pthread_join(th[t], NULL);
+                free(th);
+            }
+            pthread_mutex_destroy(&w.mu);
+        }
+    }
+
     char tmp[PATH_MAX];
     snprintf(tmp, sizeof(tmp), "%s.tmp.%d", G.report_path, (int)getpid());
     int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-    if (fd < 0) return false;
+    if (fd < 0) { free(afters); return false; }
     FILE *fp = fdopen(fd, "w");
-    if (!fp) { close(fd); unlink(tmp); return false; }
+    if (!fp) { close(fd); unlink(tmp); free(afters); return false; }
 
     fputs("{\"version\":1,\"entries\":[", fp);
+    bool first_emitted = true;
     for (size_t i = 0; i < G.record_count; ++i) {
-        if (i > 0) fputc(',', fp);
         const SnapshotRecord *r = &G.records[i];
+        if (r->kind == STATE_FILE && (r->archive_failed || r->blob[0] == '\0')) {
+            record_gap("blob-failed", r->path);
+            if (afters) free(afters[i].symlink_target);
+            continue;
+        }
+        if (!first_emitted) fputc(',', fp);
+        first_emitted = false;
         fputc('{', fp);
         write_before(fp, r);
-        if (!g_got_signal || G.journal) {
-            struct stat ast;
-            if (lstat(r->path, &ast) != 0) {
-                if (errno == ENOENT || errno == ENOTDIR) {
-                    fputs(",\"after\":{\"kind\":\"missing\"}", fp);
-                } else {
-                    fputs(",\"afterSkipped\":true", fp);
-                }
-            } else if (S_ISLNK(ast.st_mode)) {
-                char atgt[PATH_MAX];
-                ssize_t an = readlink(r->path, atgt, sizeof(atgt) - 1);
-                if (an >= 0) {
-                    atgt[an] = '\0';
-                    fputs(",\"after\":{\"kind\":\"symlink\",\"target\":", fp);
-                    write_json_str(fp, atgt);
-                    fputs("}", fp);
-                } else {
-                    fputs(",\"afterSkipped\":true", fp);
-                }
-            } else if (S_ISREG(ast.st_mode)) {
-                uint64_t afsz = (uint64_t)ast.st_size;
-                if (G.max_file_bytes > 0 && afsz > G.max_file_bytes) {
-                    const char *abase = strrchr(r->path, '/');
-                    abase = abase ? abase + 1 : r->path;
-                    char aszbuf[64];
-                    format_size_limit(G.max_file_bytes, aszbuf, sizeof(aszbuf));
-                    char adetail[PATH_MAX + 64];
-                    snprintf(adetail, sizeof(adetail), "large file >%s (%s)", aszbuf, abase);
-                    record_gap("large-file", adetail);
-                    fputs(",\"afterSkipped\":true", fp);
-                } else {
-                    char adigest[65];
-                    if (store_file_blob(r->path, afsz, adigest)) {
-                        fprintf(fp, ",\"after\":{\"kind\":\"file\",\"blob\":\"%s\",\"mode\":%u}", adigest, (unsigned int)(ast.st_mode & 0777));
-                    } else {
-                        fputs(",\"afterSkipped\":true", fp);
-                    }
-                }
-            } else {
+        if (afters && afters[i].has_after) {
+            AfterResult *ar = &afters[i];
+            if (ar->skipped) {
                 fputs(",\"afterSkipped\":true", fp);
+            } else if (ar->kind == STATE_MISSING) {
+                fputs(",\"after\":{\"kind\":\"missing\"}", fp);
+            } else if (ar->kind == STATE_SYMLINK) {
+                fputs(",\"after\":{\"kind\":\"symlink\",\"target\":", fp);
+                write_json_str(fp, ar->symlink_target ? ar->symlink_target : "");
+                fputs("}", fp);
+            } else {
+                fprintf(fp, ",\"after\":{\"kind\":\"file\",\"blob\":\"%s\",\"mode\":%u}", ar->blob, ar->mode);
             }
+            free(ar->symlink_target);
         }
         fputc('}', fp);
     }
+    free(afters);
     fputs("],\"createdDirs\":[", fp);
     for (size_t i = 0; i < G.created_dir_count; ++i) {
         if (i > 0) fputc(',', fp);
@@ -1742,39 +1949,68 @@ static void reap_adopted_children_bounded(int64_t max_ms) {
 }
 
 typedef struct {
-    pid_t *items;
-    size_t count;
+    pid_t *slots;
     size_t cap;
+    size_t count;
 } PidList;
+
+static void pidlist_grow(PidList *list) {
+    size_t ncap = list->cap ? list->cap * 2 : 64;
+    pid_t *ns = calloc(ncap, sizeof(pid_t));
+    if (!ns) return;
+    for (size_t i = 0; i < list->cap; ++i) {
+        pid_t v = list->slots[i];
+        if (v <= 0) continue;
+        size_t idx = ((uint64_t)(uint32_t)v * 2654435761ULL) & (ncap - 1);
+        while (ns[idx] > 0) idx = (idx + 1) & (ncap - 1);
+        ns[idx] = v;
+    }
+    free(list->slots);
+    list->slots = ns;
+    list->cap = ncap;
+}
 
 static void pidlist_add(PidList *list, pid_t tid) {
     if (tid <= 0) return;
-    for (size_t i = 0; i < list->count; ++i) {
-        if (list->items[i] == tid) return;
+    if ((list->count + 1) * 10 >= list->cap * 7) pidlist_grow(list);
+    size_t idx = ((uint64_t)(uint32_t)tid * 2654435761ULL) & (list->cap - 1);
+    while (list->slots[idx] > 0) {
+        if (list->slots[idx] == tid) return;
+        idx = (idx + 1) & (list->cap - 1);
     }
-    if (list->count == list->cap) {
-        size_t next = list->cap ? list->cap * 2 : 16;
-        pid_t *grown = realloc(list->items, next * sizeof(pid_t));
-        if (!grown) return;
-        list->items = grown;
-        list->cap = next;
-    }
-    list->items[list->count++] = tid;
+    list->slots[idx] = tid;
+    list->count += 1;
 }
 
 static void pidlist_remove(PidList *list, pid_t tid) {
-    for (size_t i = 0; i < list->count; ++i) {
-        if (list->items[i] == tid) {
-            list->items[i] = list->items[list->count - 1];
+    if (tid <= 0 || !list->slots || list->cap == 0) return;
+    size_t idx = ((uint64_t)(uint32_t)tid * 2654435761ULL) & (list->cap - 1);
+    while (list->slots[idx] > 0) {
+        if (list->slots[idx] == tid) {
+            list->slots[idx] = 0;
             list->count -= 1;
+            size_t hole = idx;
+            size_t cur = (idx + 1) & (list->cap - 1);
+            while (list->slots[cur] > 0) {
+                size_t ideal = ((uint64_t)(uint32_t)list->slots[cur] * 2654435761ULL) & (list->cap - 1);
+                if ((cur > hole && (ideal <= hole || ideal > cur)) ||
+                    (cur < hole && (ideal <= hole && ideal > cur))) {
+                    list->slots[hole] = list->slots[cur];
+                    list->slots[cur] = 0;
+                    hole = cur;
+                }
+                cur = (cur + 1) & (list->cap - 1);
+            }
             return;
         }
+        idx = (idx + 1) & (list->cap - 1);
     }
 }
 
 static void pidlist_signal_all(const PidList *list, int sig) {
-    for (size_t i = 0; i < list->count; ++i) {
-        if (list->items[i] > 0) kill(list->items[i], sig);
+    if (!list->slots) return;
+    for (size_t i = 0; i < list->cap; ++i) {
+        if (list->slots[i] > 0) kill(list->slots[i], sig);
     }
 }
 
@@ -1978,7 +2214,7 @@ static int run_trace_backend(int cmd_idx, char **argv) {
     }
 
     if (sig_fd >= 0) close(sig_fd);
-    free(live_tids.items);
+    free(live_tids.slots);
     if (!main_exited) {
         while (waitpid(pid, &child_status, 0) < 0 && errno == EINTR) {}
     }
@@ -2033,15 +2269,24 @@ static bool apply_env_file(const char *env_path) {
 
 int main(int argc, char **argv) {
     G.background_drain_ms = 3000;
-    G.max_file_bytes = 32ULL * 1024ULL * 1024ULL;
-    G.max_files = 5000ULL;
-    G.max_bytes = 256ULL * 1024ULL * 1024ULL;
+    G.max_file_bytes = 512ULL * 1024ULL * 1024ULL;
+    G.max_files = 100000ULL;
+    G.max_bytes = 4ULL * 1024ULL * 1024ULL * 1024ULL;
+    G.soft_file_threshold = 5000ULL;
+    pthread_mutex_init(&G.records_mu, NULL);
+    pthread_mutex_init(&G.gap_mu, NULL);
 
     /* Default system ignores */
     add_ignore("/proc");
     add_ignore("/sys");
     add_ignore("/dev");
     add_ignore("/run");
+
+    bool use_default_soft_ignore = true;
+    bool daemon_mode = false;
+    bool pack_op_mode = false;
+    const char *sock_path = NULL;
+    int idle_sec = 600;
 
     int cmd_idx = -1;
     bool probe_only = false;
@@ -2053,6 +2298,14 @@ int main(int argc, char **argv) {
             break;
         } else if (strcmp(argv[i], "--probe") == 0) {
             probe_only = true;
+        } else if (strcmp(argv[i], "--daemon") == 0) {
+            daemon_mode = true;
+        } else if (strcmp(argv[i], "--pack-op") == 0) {
+            pack_op_mode = true;
+        } else if (strcmp(argv[i], "--sock") == 0 && i + 1 < argc) {
+            sock_path = argv[++i];
+        } else if (strcmp(argv[i], "--idle-sec") == 0 && i + 1 < argc) {
+            idle_sec = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--backend") == 0 && i + 1 < argc) {
             backend_pref = argv[++i];
         } else if (strcmp(argv[i], "--blob-root") == 0 && i + 1 < argc) {
@@ -2076,6 +2329,12 @@ int main(int argc, char **argv) {
             G.max_files = strtoull(argv[++i], NULL, 10);
         } else if (strcmp(argv[i], "--max-bytes") == 0 && i + 1 < argc) {
             G.max_bytes = strtoull(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--soft-file-threshold") == 0 && i + 1 < argc) {
+            G.soft_file_threshold = strtoull(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--soft-ignore-dir") == 0 && i + 1 < argc) {
+            add_soft_ignore(argv[++i]);
+        } else if (strcmp(argv[i], "--no-default-soft-ignore") == 0) {
+            use_default_soft_ignore = false;
         } else if (strcmp(argv[i], "--ignore") == 0 && i + 1 < argc) {
             add_ignore(argv[++i]);
         } else if (strcmp(argv[i], "--drop-uid") == 0 && i + 1 < argc) {
@@ -2092,6 +2351,20 @@ int main(int argc, char **argv) {
     }
 
     if (probe_only) return run_probe(backend_pref);
+    if (daemon_mode) return pi_run_daemon_server(G.blob_root, sock_path, idle_sec);
+    if (pack_op_mode) {
+        if (!G.blob_root) return 2;
+        return pi_run_pack_op_cli(G.blob_root);
+    }
+
+    if (use_default_soft_ignore) {
+        add_soft_ignore("node_modules");
+        add_soft_ignore("target");
+        add_soft_ignore(".venv");
+        add_soft_ignore("__pycache__");
+        add_soft_ignore(".next");
+        add_soft_ignore(".nuxt");
+    }
 
     if (!G.blob_root || !G.report_path || cmd_idx < 0 || cmd_idx >= argc) {
         fprintf(stderr, "Usage: pi-rb-cow --blob-root <dir> --report <file> [options] -- <cmd> [args...]\n");
@@ -2106,6 +2379,13 @@ int main(int argc, char **argv) {
         journal_event("ready", "trace", NULL);
     }
     mkdir_p(G.blob_root, 0700);
+    if (!pi_pack_store_init(&G.pack, G.blob_root, G.has_drop_id, G.drop_uid, G.drop_gid)) {
+        fprintf(stderr, "Failed to initialize PackStore at %s\n", G.blob_root);
+        return 125;
+    }
+    if (!pi_pack_join2(G.pack.packs_dir, ".staging", G.staging_dir, sizeof(G.staging_dir))) return 125;
+    mkdir_p(G.staging_dir, 0700);
+
     add_ignore(G.blob_root);
     add_ignore(G.report_path);
     if (G.env_file) add_ignore(G.env_file);
@@ -2126,8 +2406,11 @@ int main(int argc, char **argv) {
     } else if (strcmp(backend_pref, "auto") == 0) {
         use_trace = !probe_unotify();
     }
+    int exit_rc;
     if (use_trace) {
-        return run_trace_backend(cmd_idx, argv);
+        exit_rc = run_trace_backend(cmd_idx, argv);
+        pi_pack_store_close(&G.pack);
+        return exit_rc;
     }
 
     /* Block SIGCHLD before fork so signalfd wakes poll() immediately when child exits */
@@ -2306,6 +2589,7 @@ int main(int argc, char **argv) {
     free(resp);
 
     write_report();
+    pi_pack_store_close(&G.pack);
 
     if (WIFEXITED(child_status)) return WEXITSTATUS(child_status);
     if (WIFSIGNALED(child_status)) return 128 + WTERMSIG(child_status);

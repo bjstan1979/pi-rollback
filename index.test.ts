@@ -24,11 +24,12 @@ import {
   bashPathHints,
   captureFileState as captureState,
   isDestructiveCommand,
-  isHcomSandbox,
   mutationPaths,
   restoreFileState as restoreState,
+  verifyBlobIntegrity,
   type FileState,
 } from "./journal.js";
+import { shutdownAllDaemonsSync } from "./native-store.js";
 import { currentSeq, mutations, parseRollbackControlCommand, parseRollbackPickerRequest } from "./targets.js";
 import { buildRollbackPickerItems, buildRollbackPreview, filterRollbackPickerItems, truncateAnsi } from "./picker.js";
 
@@ -70,6 +71,7 @@ function restoreFileState(path: string, state: FileState): void {
 }
 
 afterEach(() => {
+  shutdownAllDaemonsSync();
   for (const path of cleanup.splice(0)) rmSync(path, { recursive: true, force: true });
   testLayouts.clear();
 });
@@ -146,7 +148,7 @@ function mockPi(): ExtensionAPI {
   return { exec } as ExtensionAPI;
 }
 
-function harness(cwd: string, options: { sandboxed?: boolean; deepTracking?: boolean; guardDestructive?: boolean; seccompBash?: boolean; seccompExecutor?: any; overlayBash?: boolean; maxFileBytes?: number; ignorePaths?: string[]; maxOverlayFiles?: number; maxOverlayBytes?: number; workspaceRoots?: string[]; sendUserMessageError?: Error; pruneSettings?: Record<string, unknown>; selectChoice?: string | undefined; selectResolver?: (choices: string[]) => string | undefined; confirmValue?: boolean; inputValue?: string | undefined; noUI?: boolean; execImpl?: typeof exec } = {}) {
+function harness(cwd: string, options: { deepTracking?: boolean; guardDestructive?: boolean; seccompBash?: boolean; seccompExecutor?: any; overlayBash?: boolean; maxFileBytes?: number; ignorePaths?: string[]; maxOverlayFiles?: number; maxOverlayBytes?: number; workspaceRoots?: string[]; sendUserMessageError?: Error; pruneSettings?: Record<string, unknown>; selectChoice?: string | undefined; selectResolver?: (choices: string[]) => string | undefined; confirmValue?: boolean; inputValue?: string | undefined; noUI?: boolean; execImpl?: typeof exec } = {}) {
   cleanup.push(sessionStore("session-test"));
   const handlers: Record<string, (event: any, ctx: any) => Promise<any>> = {};
   const commands: Record<string, (args: string, ctx: any) => Promise<void>> = {};
@@ -227,8 +229,6 @@ function harness(cwd: string, options: { sandboxed?: boolean; deepTracking?: boo
       return { cancelled: false };
     },
   };
-  const oldMode = process.env.HCOM_WORKER_SANDBOX;
-  const oldRoot = process.env.HCOM_WORKER_SANDBOX_ROOT;
   const oldDeepTracking = process.env.PI_ROLLBACK_DEEP_TRACKING;
   const oldGuardDestructive = process.env.PI_ROLLBACK_GUARD_DESTRUCTIVE;
   const pruneRoot = mkdtempSync(join(tmpdir(), "pi-rollback-harness-store-"));
@@ -243,13 +243,10 @@ function harness(cwd: string, options: { sandboxed?: boolean; deepTracking?: boo
   ] as const;
   const oldPruneEnv = new Map(pruneEnvNames.map((name) => [name, process.env[name]]));
   for (const name of pruneEnvNames) delete process.env[name];
-  if (options.sandboxed) process.env.HCOM_WORKER_SANDBOX = "workspace";
-  else delete process.env.HCOM_WORKER_SANDBOX;
   if (options.deepTracking) process.env.PI_ROLLBACK_DEEP_TRACKING = "1";
   else delete process.env.PI_ROLLBACK_DEEP_TRACKING;
   if (options.guardDestructive === false) process.env.PI_ROLLBACK_GUARD_DESTRUCTIVE = "0";
   else delete process.env.PI_ROLLBACK_GUARD_DESTRUCTIVE;
-  delete process.env.HCOM_WORKER_SANDBOX_ROOT;
   try {
     rollbackExtension(pi, {
       normalLayoutRoot: pruneRoot,
@@ -265,8 +262,6 @@ function harness(cwd: string, options: { sandboxed?: boolean; deepTracking?: boo
       maxOverlayBytes: options.maxOverlayBytes,
     });
   } finally {
-    if (oldMode === undefined) delete process.env.HCOM_WORKER_SANDBOX; else process.env.HCOM_WORKER_SANDBOX = oldMode;
-    if (oldRoot === undefined) delete process.env.HCOM_WORKER_SANDBOX_ROOT; else process.env.HCOM_WORKER_SANDBOX_ROOT = oldRoot;
     if (oldDeepTracking === undefined) delete process.env.PI_ROLLBACK_DEEP_TRACKING; else process.env.PI_ROLLBACK_DEEP_TRACKING = oldDeepTracking;
     if (oldGuardDestructive === undefined) delete process.env.PI_ROLLBACK_GUARD_DESTRUCTIVE; else process.env.PI_ROLLBACK_GUARD_DESTRUCTIVE = oldGuardDestructive;
     for (const name of pruneEnvNames) {
@@ -306,17 +301,14 @@ test("staged-path validator checks component boundaries and literal NUL-delimite
   assert.throws(() => validateStagedPaths("unterminated", root, gitDir), /NUL termination/);
 });
 
-for (const mode of ["normal", "sandbox"] as const) {
-  for (const scope of ["ancestor", "agent"] as const) {
-    test(`nested stores stay out of repeated ${mode} captures from ${scope}, including a dirty old index`, async () => {
-      const base = mkdtempSync(join(tmpdir(), "pi-rollback-nested-"));
-      cleanup.push(base);
-      const agent = join(base, ".pi", "agent");
-      mkdirSync(agent, { recursive: true });
-      const cwd = scope === "agent" ? agent : base;
-      const storeBase = mode === "normal"
-        ? sessionSnapshotStore("nested-test", join(agent, "rollback-snapshots"))
-        : join(cwd, ".pi", ".rollback-snapshots", safeHash("nested-test"));
+for (const scope of ["ancestor", "agent"] as const) {
+  test(`nested stores stay out of repeated normal captures from ${scope}, including a dirty old index`, async () => {
+    const base = mkdtempSync(join(tmpdir(), "pi-rollback-nested-"));
+    cleanup.push(base);
+    const agent = join(base, ".pi", "agent");
+    mkdirSync(agent, { recursive: true });
+    const cwd = scope === "agent" ? agent : base;
+    const storeBase = sessionSnapshotStore("nested-test", join(agent, "rollback-snapshots"));
       const gitDir = snapshotDirectory(cwd, storeBase);
       const reserved = [".pi/.rollback-snapshots/old/index", ".pi/agent/rollback-snapshots/old/objects/blob",
         "arbitrary/deep/worktree/.pi/.rollback-snapshots/old/objects/blob",
@@ -344,9 +336,8 @@ for (const mode of ["normal", "sandbox"] as const) {
       for (const path of ordinary) writeFileSync(join(cwd, path), "after\n");
       assert.equal((await restoreSnapshot(mockPi(), cwd, target, storeBase)).files, ordinary.length);
       for (const path of [...ordinary, ...reserved]) assert.equal(readFileSync(join(cwd, path), "utf8"), "before\n");
-      assert.equal(await captureSnapshot(mockPi(), cwd, storeBase), target);
-    });
-  }
+    assert.equal(await captureSnapshot(mockPi(), cwd, storeBase), target);
+  });
 }
 
 test("dynamic snapshot store exclusions escape literal glob characters without hiding user sessions", async () => {
@@ -746,56 +737,21 @@ test("shell snapshots are disabled by default", async () => {
   assert.equal(run.entries.some((entry) => entry.data?.kind === "root"), false);
 });
 
-test("sandbox mode snapshots cwd only and stores its shadow repo inside cwd", async () => {
-  const cwd = mkdtempSync(join(tmpdir(), "pi-rollback-sandbox-"));
-  cleanup.push(cwd);
-  const file = join(cwd, "demo.txt");
-  writeFileSync(file, "sandbox original\n");
-  const run = harness(cwd, { sandboxed: true });
-
-  await run.handlers.agent_start!({}, run.ctx);
-  await run.handlers.turn_start!({ turnIndex: 0 }, run.ctx);
-  writeFileSync(file, "sandbox changed\n");
-  await run.handlers.turn_end!({ turnIndex: 0 }, run.ctx);
-  assert.equal(existsSync(join(cwd, ".pi", ".rollback-snapshots")), true);
-  const sandboxRoot = join(cwd, ".pi", ".rollback-snapshots");
-  const session = readdirSync(sandboxRoot).find((name) => /^[0-9a-f]{24}$/.test(name));
-  const activity = JSON.parse(readFileSync(join(sandboxRoot, session!, ".activity.json"), "utf8"));
-  assert.equal(typeof activity.lastUsedAt, "number");
-
-  await run.commands.rollback!("1", run.ctx);
-  assert.equal(readFileSync(file, "utf8"), "sandbox original\n");
-  await run.commands.redo!("", run.ctx);
-  assert.equal(readFileSync(file, "utf8"), "sandbox changed\n");
-});
-
-test("sandbox detection uses canonical active modes and path filtering", () => {
-  assert.equal(isHcomSandbox({ HCOM_WORKER_SANDBOX: "workspace" }), true);
-  assert.equal(isHcomSandbox({ HCOM_WORKER_SANDBOX: "podman-workspace" }), true);
-  assert.equal(isHcomSandbox({ HCOM_WORKER_SANDBOX: "off", HCOM_WORKER_SANDBOX_ROOT: "/stale" }), false);
-  assert.equal(isHcomSandbox({ HCOM_WORKER_SANDBOX: "unexpected", HCOM_WORKER_SANDBOX_ROOT: "/stale" }), false);
-  const cwd = mkdtempSync(join(tmpdir(), "pi-rollback-filter-"));
-  const external = mkdtempSync(join(tmpdir(), "pi-rollback-filter-out-"));
-  cleanup.push(cwd, external);
-  assert.deepEqual(mutationPaths("write", { path: join(external, "x.txt") }, cwd, true), []);
-  assert.deepEqual(mutationPaths("write", { path: join(external, "x.txt") }, cwd, false), [join(external, "x.txt")]);
-});
-
 test("write and edit journal @ mentions and ~/ paths the way Pi resolves them", () => {
   const cwd = realpathSync(mkdtempSync(join(tmpdir(), "pi-rollback-at-home-")));
   cleanup.push(cwd);
   const home = realpathSync(homedir());
   const mention = join(cwd, "src", "app.ts");
-  assert.deepEqual(mutationPaths("write", { path: "@src/app.ts" }, cwd, false), [mention]);
-  assert.deepEqual(mutationPaths("edit", { path: "@src/app.ts" }, cwd, false), [mention]);
-  assert.deepEqual(mutationPaths("write", { path: "~/pi-rollback-home-probe.txt" }, cwd, false), [join(home, "pi-rollback-home-probe.txt")]);
-  assert.deepEqual(mutationPaths("edit", { path: "@~/pi-rollback-home-probe.txt" }, cwd, false), [join(home, "pi-rollback-home-probe.txt")]);
+  assert.deepEqual(mutationPaths("write", { path: "@src/app.ts" }, cwd), [mention]);
+  assert.deepEqual(mutationPaths("edit", { path: "@src/app.ts" }, cwd), [mention]);
+  assert.deepEqual(mutationPaths("write", { path: "~/pi-rollback-home-probe.txt" }, cwd), [join(home, "pi-rollback-home-probe.txt")]);
+  assert.deepEqual(mutationPaths("edit", { path: "@~/pi-rollback-home-probe.txt" }, cwd), [join(home, "pi-rollback-home-probe.txt")]);
 
   const literal = join(cwd, "@literal.txt");
   writeFileSync(literal, "keep the at sign\n");
-  assert.deepEqual(mutationPaths("edit", { path: "@literal.txt" }, cwd, false), [literal]);
+  assert.deepEqual(mutationPaths("edit", { path: "@literal.txt" }, cwd), [literal]);
   // ts_morph is not a Pi write/edit path and must keep the literal spelling.
-  assert.deepEqual(mutationPaths("ts_morph", { filePath: "@src/app.ts" }, cwd, false), [join(cwd, "@src", "app.ts")]);
+  assert.deepEqual(mutationPaths("ts_morph", { filePath: "@src/app.ts" }, cwd), [join(cwd, "@src", "app.ts")]);
 });
 
 test("snapshot guard rejects the home directory and every subtree under it", () => {
@@ -1166,24 +1122,6 @@ test("restoreFileState refuses to replace a directory with a restored file", () 
   // restore must fail closed instead of deleting it recursively.
   assert.throws(() => restoreFileState(target, state), /Refusing to replace directory with a restored file/);
   assert.equal(readFileSync(join(target, "nested", "unrelated.txt"), "utf8"), "unrelated work\n");
-});
-
-test("excludeNestedStore excludes parent .rollback-snapshots directory in sandbox mode", async () => {
-  const cwd = mkdtempSync(join(tmpdir(), "pi-rollback-sandbox-exclude-"));
-  cleanup.push(cwd);
-  const run = harness(cwd, { sandboxed: true });
-  await run.handlers.agent_start!({}, run.ctx);
-  await run.handlers.turn_start!({ turnIndex: 0 }, run.ctx);
-  const snapshotRoot = join(cwd, ".pi", ".rollback-snapshots");
-  const [sessionHash] = readdirSync(snapshotRoot).filter((name) => /^[0-9a-f]{24}$/.test(name));
-  assert.ok(sessionHash);
-  const sessionDir = join(snapshotRoot, sessionHash);
-  const [cwdHash] = readdirSync(sessionDir).filter((name) => /^[0-9a-f]{24}$/.test(name));
-  assert.ok(cwdHash);
-  const excludePath = join(sessionDir, cwdHash, "info", "exclude");
-  assert.ok(existsSync(excludePath));
-  const excludeContent = readFileSync(excludePath, "utf8");
-  assert.ok(excludeContent.includes("/.pi/.rollback-snapshots/"));
 });
 
 test("restoreFileState cleans up temporary file when operation fails", () => {
@@ -1726,8 +1664,8 @@ test("destructive guard in an unwhitelisted $HOME subtree recovers statically re
   assert.equal(readFileSync(precious, "utf8"), "keep me\n");
 });
 
-test("restoreFileState removes broken symlinks for missing state and storeBlob self-heals truncated blobs", async () => {
-  const { symlinkSync } = await import("node:fs");
+test("restoreFileState removes broken symlinks for missing state and detects corrupt Packfile v2 frames", async () => {
+  const { openSync, writeSync, closeSync, symlinkSync } = await import("node:fs");
   const cwd = mkdtempSync(join(tmpdir(), "pi-rollback-reliability-"));
   const blobRoot = mkdtempSync(join(tmpdir(), "pi-rollback-blobs-heal-"));
   cleanup.push(cwd, blobRoot);
@@ -1739,23 +1677,23 @@ test("restoreFileState removes broken symlinks for missing state and storeBlob s
   assert.throws(() => statSync(broken));
   assert.equal(existsSync(broken), false);
 
-  // 2. A 0-byte truncated blob left by an interrupted write is healed on re-capture.
+  // 2. Packfile v2 integrity check fails closed when pack payload/CRC is corrupted.
   const file = join(cwd, "important.txt");
   writeFileSync(file, "critical data\n");
   const first = captureState(file, blobRoot);
   assert.equal(first.kind, "file");
-  const bPath = join(blobRoot, first.blob.slice(0, 2), first.blob.slice(2));
-  writeFileSync(bPath, ""); // simulate crash-truncated 0-byte blob
-  assert.equal(statSync(bPath).size, 0);
-  // Force re-capture (modify file mtime/content then restore original)
-  writeFileSync(file, "temp\n");
-  captureState(file, blobRoot);
-  writeFileSync(file, "critical data\n");
-  captureState(file, blobRoot);
-  assert.equal(statSync(bPath).size, Buffer.byteLength("critical data\n"));
-  writeFileSync(file, "corrupted\n");
+  verifyBlobIntegrity(first, blobRoot);
+  writeFileSync(file, "modified\n");
   restoreState(file, first, blobRoot);
   assert.equal(readFileSync(file, "utf8"), "critical data\n");
+
+  const packFile = join(blobRoot, "packs", "pack-000001.dat");
+  const pfd = openSync(packFile, "r+");
+  const psize = statSync(packFile).size;
+  writeSync(pfd, Buffer.from([0xff]), 0, 1, psize - 1);
+  closeSync(pfd);
+  assert.throws(() => verifyBlobIntegrity(first, blobRoot), /Corrupt/);
+  assert.throws(() => restoreState(file, first, blobRoot), /Corrupt/);
 });
 
 test("rollback preflight aborts before touching any file when a later mutation target is a directory", async () => {

@@ -46,7 +46,7 @@ import {
 import { DEFAULT_MAX_OVERLAY_BYTES, DEFAULT_MAX_OVERLAY_FILES, type OverlayFileChange, type OverlaySkippedBulk } from "./overlay.js";
 import type { RollbackGapRecord } from "./types.js";
 
-export const DEFAULT_MAX_FILE_BYTES = 32 * 1024 * 1024; // 32 MiB per file
+export const DEFAULT_MAX_FILE_BYTES = 512 * 1024 * 1024; // 512 MiB per file
 export const DEFAULT_BACKGROUND_DRAIN_MS = 3_000;
 
 const SAFE_SUDO_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
@@ -255,9 +255,19 @@ export function defaultSeccompIgnorePaths(extraIgnores: readonly string[] = []):
   return [...new Set(list.map((p) => resolve(p)))];
 }
 
+function nativeSourceFiles(): string[] {
+  const dir = join(dirname(fileURLToPath(import.meta.url)), "native");
+  return [
+    join(dir, "pi-rb-cow.c"),
+    join(dir, "pi-rb-pack.h"),
+    join(dir, "pi-rb-daemon.h"),
+    join(dir, "pi-rb-blake3.h"),
+    join(dir, "pi-rb-lz4.h"),
+  ];
+}
+
 function sourcePath(): string {
-  const here = dirname(fileURLToPath(import.meta.url));
-  return join(here, "native", "pi-rb-cow.c");
+  return nativeSourceFiles()[0]!;
 }
 
 function formatByteSize(bytes: number): string {
@@ -282,8 +292,11 @@ export function ensureSeccompHelperBinary(
   if (!existsSync(src)) {
     return { ok: false, reason: "source-missing", detail: `missing ${src}` };
   }
-  const srcContent = readFileSync(src);
-  const srcHash = createHash("sha256").update(srcContent).digest("hex").slice(0, 16);
+  const hasher = createHash("sha256");
+  for (const file of nativeSourceFiles()) {
+    if (existsSync(file)) hasher.update(file).update("\0").update(readFileSync(file));
+  }
+  const srcHash = hasher.digest("hex").slice(0, 16);
   const binName = `pi-rb-cow-${process.arch}-${srcHash}`;
   const dest = join(cacheDir, binName);
   if (existsSync(dest)) {
@@ -291,7 +304,7 @@ export function ensureSeccompHelperBinary(
   }
   mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
   const tmpOut = join(cacheDir, `.${binName}.${process.pid}.${randomUUID()}`);
-  const compiler = spawnSync("gcc", ["-O2", "-Wall", "-Wextra", src, "-o", tmpOut, "-ldl"], {
+  const compiler = spawnSync("gcc", ["-O3", "-pthread", "-Wall", "-Wextra", src, "-o", tmpOut, "-ldl"], {
     encoding: "utf8",
     timeout: 30_000,
   });
