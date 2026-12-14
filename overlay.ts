@@ -502,8 +502,8 @@ export function parseOverlayEnabled(settingsPath: string, env: NodeJS.ProcessEnv
   return process.platform === "linux";
 }
 
-export const DEFAULT_MAX_OVERLAY_FILES = 100_000;
-export const DEFAULT_MAX_OVERLAY_BYTES = 4 * 1024 * 1024 * 1024;
+export const DEFAULT_MAX_OVERLAY_FILES = 50_000;
+export const DEFAULT_MAX_OVERLAY_BYTES = 2 * 1024 * 1024 * 1024;
 const BULK_FSYNC_SKIP_THRESHOLD = 32;
 
 export interface OverlayLimits {

@@ -9,10 +9,10 @@
  *   per path into content-addressed `blobs/`.
  * - Network mounts (NFS / SMB / CIFS / Ceph / FUSE sshfs/rclone) are detected via
  *   kernel `statfs(2)` and skipped with zero network readback + explicit gap record.
- * - Single files exceeding `PI_ROLLBACK_MAX_FILE_BYTES` (default 32 MiB) are skipped
+ * - Single files exceeding `PI_ROLLBACK_MAX_FILE_BYTES` (default 256 MiB) are skipped
  *   individually with an explicit gap record while other files in the same command
  *   remain 100% protected.
- * - Bulk commands exceeding `maxFiles` (default 5000) or `maxBytes` (default 256 MiB)
+ * - Bulk commands exceeding `maxFiles` (default 50000) or `maxBytes` (default 2 GiB)
  *   trip an instant bypass fuse + explicit `bulk-cap` gap record.
  * - Aborted/timed-out commands automatically revert all captured pre-write states.
  */
@@ -46,7 +46,7 @@ import {
 import { DEFAULT_MAX_OVERLAY_BYTES, DEFAULT_MAX_OVERLAY_FILES, type OverlayFileChange, type OverlaySkippedBulk } from "./overlay.js";
 import type { RollbackGapRecord } from "./types.js";
 
-export const DEFAULT_MAX_FILE_BYTES = 512 * 1024 * 1024; // 512 MiB per file
+export const DEFAULT_MAX_FILE_BYTES = 256 * 1024 * 1024; // 256 MiB per file
 export const DEFAULT_BACKGROUND_DRAIN_MS = 3_000;
 
 const SAFE_SUDO_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";

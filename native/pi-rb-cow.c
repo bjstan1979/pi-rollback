@@ -2269,9 +2269,9 @@ static bool apply_env_file(const char *env_path) {
 
 int main(int argc, char **argv) {
     G.background_drain_ms = 3000;
-    G.max_file_bytes = 512ULL * 1024ULL * 1024ULL;
-    G.max_files = 100000ULL;
-    G.max_bytes = 4ULL * 1024ULL * 1024ULL * 1024ULL;
+    G.max_file_bytes = 256ULL * 1024ULL * 1024ULL;
+    G.max_files = 50000ULL;
+    G.max_bytes = 2ULL * 1024ULL * 1024ULL * 1024ULL;
     G.soft_file_threshold = 5000ULL;
     pthread_mutex_init(&G.records_mu, NULL);
     pthread_mutex_init(&G.gap_mu, NULL);

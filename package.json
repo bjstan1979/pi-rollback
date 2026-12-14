@@ -1,6 +1,6 @@
 {
   "name": "pi-rollback",
-  "version": "0.7.0",
+  "version": "1.0.0",
   "description": "Branch-aware conversation and workspace rollback for Pi",
   "type": "module",
   "license": "MIT",
