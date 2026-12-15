@@ -27,7 +27,7 @@ import {
   type PruneDependencies,
   type ProcessLiveness,
 } from "./prune.js";
-import { storeBatchManifest, storeBlob } from "./journal.js";
+import { storeBatchManifest, storeBlob, storeFileGuards } from "./journal.js";
 import { packReadBlobSync, packVerifyBlobSync, readPackIndexDigestCount, shutdownAllDaemonsSync } from "./native-store.js";
 
 const DAY = 24 * 60 * 60 * 1_000;
@@ -562,6 +562,50 @@ test("pruneSnapshots protects manifestBlob and all inner file blobs referenced i
   assert.equal(packReadBlobSync(blobRoot, innerAfter).toString(), "inner-after-payload");
   assert.throws(() => packVerifyBlobSync(blobRoot, expiredManifest), /Corrupt or missing/);
   assert.throws(() => packVerifyBlobSync(blobRoot, orphanInner), /Corrupt or missing/);
+});
+
+test("pruneSnapshots protects fileGuardsBlob and inner guard blobs referenced in recent sessions", () => {
+  const dir = root();
+  const layoutRoot = join(dir, "rollback-snapshots");
+  const blobRoot = join(layoutRoot, "blobs");
+  const sessionsDir = join(dir, "sessions");
+  mkdirSync(sessionsDir, { recursive: true });
+
+  const now = 1_800_000_000_000;
+  const freshSec = (now - 5 * 60 * 1000) / 1000;
+
+  const guardedBlob = storeBlob(Buffer.from("guarded-file-pre-rollback"), blobRoot);
+  const expiredGuardBlob = storeBlob(Buffer.from("expired-guard-blob-payload"), blobRoot);
+  const guardsDigest = storeFileGuards(
+    [{ path: "/tmp/guarded.txt", state: { kind: "file", blob: guardedBlob, mode: 0o644 } }],
+    blobRoot,
+  );
+  const expiredGuardsDigest = storeFileGuards(
+    [{ path: "/tmp/expired.txt", state: { kind: "file", blob: expiredGuardBlob, mode: 0o644 } }],
+    blobRoot,
+  );
+
+  const recentSess = join(sessionsDir, "2026-12-15_redo-guards.jsonl");
+  writeFileSync(
+    recentSess,
+    `${JSON.stringify({ type: "custom", customType: "pi-rollback-redo", data: { version: 1, sourceEntryId: "a", targetEntryId: "b", targetLabel: "x", mode: "normal", fileGuardsBlob: guardsDigest, createdAt: now } })}\n`,
+  );
+  utimesSync(recentSess, freshSec, freshSec);
+
+  const report = pruneSnapshots({
+    layoutRoot,
+    mode: "normal",
+    blobRoot,
+    sessionsDir,
+    config: { enabled: true, retentionMs: 7 * DAY, maxBytes: 0, intervalMs: 0, migrationGraceMs: 0 },
+    dependencies: { now: () => now },
+  });
+
+  assert.deepEqual(report.errors, []);
+  packVerifyBlobSync(blobRoot, guardsDigest);
+  assert.equal(packReadBlobSync(blobRoot, guardedBlob).toString(), "guarded-file-pre-rollback");
+  assert.throws(() => packVerifyBlobSync(blobRoot, expiredGuardsDigest), /Corrupt or missing/);
+  assert.throws(() => packVerifyBlobSync(blobRoot, expiredGuardBlob), /Corrupt or missing/);
 });
 
 test("a detached background journal protects old pre-images until the session store expires", () => {

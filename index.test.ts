@@ -535,6 +535,46 @@ test("normal mode rollback and redo restore files plus the original checkpoint b
   assert.deepEqual(run.activeEntries().flatMap((entry) => entry.data?.label ? [entry.data.label] : []), originalLabels);
 });
 
+test("externalizes large redo fileGuards (>64) to fileGuardsBlob, rejects modified guard, and redoes cleanly", async () => {
+  const cwd = mkdtempSync(join(tmpdir(), "pi-rollback-ext-guards-"));
+  cleanup.push(cwd, snapshotDir(cwd));
+  const files: string[] = [];
+  for (let i = 0; i < 80; i += 1) {
+    const p = join(cwd, `f_${i}.txt`);
+    writeFileSync(p, `orig-${i}\n`);
+    files.push(p);
+  }
+  const run = harness(cwd);
+  await run.handlers.agent_start!({}, run.ctx);
+  await run.handlers.turn_start!({ turnIndex: 0 }, run.ctx);
+  for (let i = 0; i < files.length; i += 1) {
+    await run.handlers.tool_call!({ toolName: "write", input: { path: files[i]! } }, run.ctx);
+    writeFileSync(files[i]!, `mod-${i}\n`);
+  }
+  await run.handlers.turn_end!({ turnIndex: 0 }, run.ctx);
+
+  await run.commands.rollback!('{"runCount":1}', run.ctx);
+  const redoEntry = run.activeEntries().findLast((entry) => entry.customType === "pi-rollback-redo");
+  assert.ok(redoEntry);
+  assert.equal(typeof redoEntry.data?.fileGuardsBlob, "string");
+  assert.match(redoEntry.data.fileGuardsBlob, /^[0-9a-f]{64}$/);
+  assert.equal(redoEntry.data?.fileGuards, undefined);
+  for (let i = 0; i < files.length; i += 1) {
+    assert.equal(readFileSync(files[i]!, "utf8"), `orig-${i}\n`);
+  }
+
+  // Tampering one guarded file must block redo; reverting it allows full redo of all 80 files.
+  writeFileSync(files[42]!, "tampered\n");
+  await run.commands.redo!("", run.ctx);
+  assert.match(run.notifications.at(-1)!, /Redo unavailable because/);
+  writeFileSync(files[42]!, "orig-42\n");
+
+  await run.commands.redo!("", run.ctx);
+  for (let i = 0; i < files.length; i += 1) {
+    assert.equal(readFileSync(files[i]!, "utf8"), `mod-${i}\n`);
+  }
+});
+
 test("announces the last rollback outcome and named restore points exactly once per change", async () => {
   const cwd = mkdtempSync(join(tmpdir(), "pi-rollback-context-note-"));
   cleanup.push(cwd, snapshotDir(cwd));

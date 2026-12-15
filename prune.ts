@@ -713,6 +713,7 @@ function sameActivity(a: ActivityRecord, b: ActivityRecord): boolean {
 
 const BLOB_JSON_RE = /"blob"\s*:\s*"([0-9a-f]{64})"/g;
 const MANIFEST_BLOB_JSON_RE = /"manifestBlob"\s*:\s*"([0-9a-f]{64})"/g;
+const FILE_GUARDS_BLOB_JSON_RE = /"fileGuardsBlob"\s*:\s*"([0-9a-f]{64})"/g;
 const SESSION_ID_FILE_RE = /_([0-9a-fA-F-]+)\.jsonl$/;
 
 function sessionCandidateHash(sessionId: string): string {
@@ -752,12 +753,17 @@ function collectSessionProtectedBlobs(
           protectedBlobs.add(match[1]!);
         }
       }
-      if (text.includes('"manifestBlob"')) {
-        MANIFEST_BLOB_JSON_RE.lastIndex = 0;
-        let match: RegExpExecArray | null;
-        while ((match = MANIFEST_BLOB_JSON_RE.exec(text)) !== null) {
-          protectedBlobs.add(match[1]!);
-          manifestBlobs.add(match[1]!);
+      for (const [regex, needle] of [
+        [MANIFEST_BLOB_JSON_RE, '"manifestBlob"'],
+        [FILE_GUARDS_BLOB_JSON_RE, '"fileGuardsBlob"'],
+      ] as const) {
+        if (text.includes(needle)) {
+          regex.lastIndex = 0;
+          let match: RegExpExecArray | null;
+          while ((match = regex.exec(text)) !== null) {
+            protectedBlobs.add(match[1]!);
+            manifestBlobs.add(match[1]!);
+          }
         }
       }
     }

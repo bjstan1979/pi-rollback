@@ -111,6 +111,7 @@ export interface RedoRecord {
   mode: "normal";
   mutations?: Mutation[];
   fileGuards?: Array<{ path: string; state: FileState }>;
+  fileGuardsBlob?: string;
   rootGuards?: RootState[];
   createdAt: number;
 }

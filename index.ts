@@ -14,11 +14,13 @@ import {
   isDestructiveCommand,
   isWithin,
   mutationPaths,
+  readFileGuards,
   removeEmptyDirSafe,
   restoreFileState,
   sameFileState,
   seedStatMemo,
   storeBatchManifest,
+  storeFileGuards,
   verifyBlobIntegrity,
   verifyRestoreFileState,
 } from "./journal.js";
@@ -191,6 +193,7 @@ type AppliedState =
   | { kind: "rmdir"; path: string };
 
 const BATCH_INLINE_LIMIT = 32;
+const INLINE_REDO_FILE_GUARDS_MAX = 64;
 const GAP_MUTATING_TOOLS = new Set(["write", "edit", "ts_morph", "bash", "powershell"]);
 
 function ensureDirsForRedo(
@@ -375,9 +378,11 @@ async function assertRedoGuards(
   blobRoot: string | undefined,
   extraStores: readonly string[],
 ): Promise<void> {
-  const fileGuards = redo.fileGuards ?? [];
+  const resolvedBlobRoot = blobRoot ?? defaultBlobRoot();
+  const fileGuards = typeof redo.fileGuardsBlob === "string"
+    ? readFileGuards(redo.fileGuardsBlob, resolvedBlobRoot)
+    : (redo.fileGuards ?? []);
   if (fileGuards.length > 0) {
-    const resolvedBlobRoot = blobRoot ?? defaultBlobRoot();
     const states = await packCaptureBatchAsync(resolvedBlobRoot, fileGuards.map((g) => g.path));
     for (let i = 0; i < fileGuards.length; i += 1) {
       const guard = fileGuards[i]!;
@@ -789,6 +794,12 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
         }
       } else if (entry.customType === REDO_TYPE) {
         const redo = entry.data as Partial<RedoRecord>;
+        if (typeof redo.fileGuardsBlob === "string") {
+          blobs.add(redo.fileGuardsBlob);
+          try {
+            for (const guard of readFileGuards(redo.fileGuardsBlob, options.blobRoot)) addState(guard.state);
+          } catch {}
+        }
         for (const guard of redo.fileGuards ?? []) addState(guard.state);
         for (const mutation of redo.mutations ?? []) {
           if (mutation.kind === "file") {
@@ -1413,6 +1424,7 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
       try {
         const outcome = await applyMutationsFast(pi, selected, "before", options.blobRoot, extraStores, applied);
         files = outcome.files;
+        const fileGuards = outcome.fileGuards ?? [];
         redo = {
           version: 1,
           sourceEntryId,
@@ -1420,7 +1432,9 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
           targetLabel: target.label,
           mode: "normal",
           mutations: [...selected].reverse(),
-          fileGuards: outcome.fileGuards ?? [],
+          ...(fileGuards.length > INLINE_REDO_FILE_GUARDS_MAX
+            ? { fileGuardsBlob: storeFileGuards(fileGuards, options.blobRoot, { fsync: false }) }
+            : { fileGuards }),
           rootGuards: outcome.rootGuards ?? [],
           createdAt: Date.now(),
         };

@@ -146,11 +146,26 @@ export interface ManifestFileChange {
   after: FileState;
 }
 
+export interface RedoFileGuard {
+  path: string;
+  state: FileState;
+}
+
 const manifestMemo = new Map<string, ManifestFileChange[]>();
+const fileGuardsMemo = new Map<string, RedoFileGuard[]>();
+
+function putBoundedMemo<K, V>(memo: Map<K, V>, key: K, value: V, limit: number): void {
+  if (memo.size >= limit) {
+    const oldest = memo.keys().next().value;
+    if (oldest !== undefined) memo.delete(oldest);
+  }
+  memo.set(key, value);
+}
 
 export function clearFileStateCache(): void {
   statMemo.clear();
   manifestMemo.clear();
+  fileGuardsMemo.clear();
 }
 
 export function storeBatchManifest(
@@ -161,11 +176,7 @@ export function storeBatchManifest(
   const payload = Buffer.from(JSON.stringify({ version: 1, changes }), "utf8");
   const digest = storeBlob(payload, blobRoot, options);
   const key = `${blobRoot}\0${digest}`;
-  if (manifestMemo.size >= MANIFEST_MEMO_LIMIT) {
-    const oldest = manifestMemo.keys().next().value;
-    if (oldest !== undefined) manifestMemo.delete(oldest);
-  }
-  manifestMemo.set(key, changes.map((c) => ({ path: c.path, before: c.before, after: c.after })));
+  putBoundedMemo(manifestMemo, key, changes.map((c) => ({ path: c.path, before: c.before, after: c.after })), MANIFEST_MEMO_LIMIT);
   return digest;
 }
 
@@ -187,12 +198,42 @@ export function readBatchManifest(
     throw new Error(`Invalid rollback batch manifest: ${manifestBlob}`);
   }
   const changes = parsed.changes as ManifestFileChange[];
-  if (manifestMemo.size >= MANIFEST_MEMO_LIMIT) {
-    const oldest = manifestMemo.keys().next().value;
-    if (oldest !== undefined) manifestMemo.delete(oldest);
-  }
-  manifestMemo.set(key, changes);
+  putBoundedMemo(manifestMemo, key, changes, MANIFEST_MEMO_LIMIT);
   return changes;
+}
+
+export function storeFileGuards(
+  guards: readonly RedoFileGuard[],
+  blobRoot = defaultBlobRoot(),
+  options: { fsync?: boolean } = {},
+): string {
+  const payload = Buffer.from(JSON.stringify({ version: 1, guards }), "utf8");
+  const digest = storeBlob(payload, blobRoot, options);
+  const key = `${blobRoot}\0${digest}`;
+  putBoundedMemo(fileGuardsMemo, key, guards.map((g) => ({ path: g.path, state: g.state })), MANIFEST_MEMO_LIMIT);
+  return digest;
+}
+
+export function readFileGuards(
+  fileGuardsBlob: string,
+  blobRoot = defaultBlobRoot(),
+): RedoFileGuard[] {
+  assertValidBlobDigest(fileGuardsBlob);
+  const key = `${blobRoot}\0${fileGuardsBlob}`;
+  const cached = fileGuardsMemo.get(key);
+  if (cached) {
+    fileGuardsMemo.delete(key);
+    fileGuardsMemo.set(key, cached);
+    return cached;
+  }
+  const content = packReadBlobSync(blobRoot, fileGuardsBlob);
+  const parsed = JSON.parse(content.toString("utf8")) as { version?: unknown; guards?: unknown };
+  if (parsed?.version !== 1 || !Array.isArray(parsed.guards)) {
+    throw new Error(`Invalid redo fileGuards manifest: ${fileGuardsBlob}`);
+  }
+  const guards = parsed.guards as RedoFileGuard[];
+  putBoundedMemo(fileGuardsMemo, key, guards, MANIFEST_MEMO_LIMIT);
+  return guards;
 }
 
 /**
