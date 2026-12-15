@@ -12,7 +12,7 @@ import {
 } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { clearFileStateCache, isWithin, writeAtomicFile } from "./journal.js";
-import { packGcCompactSync, packReadBlobSync } from "./native-store.js";
+import { packGcCompactSync, packReadBlobIfPresentSync } from "./native-store.js";
 
 const HASH = /^[0-9a-f]{24}$/;
 const TOKEN = /^[0-9a-f]{32}$/;
@@ -720,6 +720,33 @@ function sessionCandidateHash(sessionId: string): string {
   return `sessions/${createHash("sha256").update(sessionId).digest("hex").slice(0, 24)}`;
 }
 
+function scanBlobReferences(
+  text: string,
+  protectedBlobs: Set<string>,
+  manifestBlobs: Set<string>,
+): void {
+  if (text.includes('"blob"')) {
+    BLOB_JSON_RE.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = BLOB_JSON_RE.exec(text)) !== null) {
+      protectedBlobs.add(match[1]!);
+    }
+  }
+  for (const [regex, needle] of [
+    [MANIFEST_BLOB_JSON_RE, '"manifestBlob"'],
+    [FILE_GUARDS_BLOB_JSON_RE, '"fileGuardsBlob"'],
+  ] as const) {
+    if (text.includes(needle)) {
+      regex.lastIndex = 0;
+      let match: RegExpExecArray | null;
+      while ((match = regex.exec(text)) !== null) {
+        protectedBlobs.add(match[1]!);
+        manifestBlobs.add(match[1]!);
+      }
+    }
+  }
+}
+
 function collectSessionProtectedBlobs(
   sessionsDir: string,
   leased: ReadonlySet<string>,
@@ -727,6 +754,7 @@ function collectSessionProtectedBlobs(
   retentionMs: number,
   protectedBlobs: Set<string>,
   manifestBlobs: Set<string>,
+  onlyRollbackCustomEntries = false,
 ): void {
   const rootStat = tryLstat(sessionsDir);
   if (!rootStat || !rootStat.isDirectory() || rootStat.isSymbolicLink()) return;
@@ -746,25 +774,30 @@ function collectSessionProtectedBlobs(
       const isRecent = st.mtimeMs + retentionMs > now;
       if (!isLeased && !isRecent) continue;
       const text = readFileSync(full, "utf8");
-      if (text.includes('"blob"')) {
-        BLOB_JSON_RE.lastIndex = 0;
-        let match: RegExpExecArray | null;
-        while ((match = BLOB_JSON_RE.exec(text)) !== null) {
-          protectedBlobs.add(match[1]!);
-        }
+      if (!onlyRollbackCustomEntries) {
+        scanBlobReferences(text, protectedBlobs, manifestBlobs);
+        continue;
       }
-      for (const [regex, needle] of [
-        [MANIFEST_BLOB_JSON_RE, '"manifestBlob"'],
-        [FILE_GUARDS_BLOB_JSON_RE, '"fileGuardsBlob"'],
-      ] as const) {
-        if (text.includes(needle)) {
-          regex.lastIndex = 0;
-          let match: RegExpExecArray | null;
-          while ((match = regex.exec(text)) !== null) {
-            protectedBlobs.add(match[1]!);
-            manifestBlobs.add(match[1]!);
-          }
+      if (!text.includes("pi-rollback-")) continue;
+      for (const line of text.split("\n")) {
+        if (
+          !line.includes("pi-rollback-")
+          || (!line.includes('"blob"') && !line.includes('"manifestBlob"') && !line.includes('"fileGuardsBlob"'))
+        ) {
+          continue;
         }
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(line);
+        } catch {
+          continue;
+        }
+        if (!parsed || typeof parsed !== "object") continue;
+        const rec = parsed as Record<string, unknown>;
+        if (rec.type !== "custom" || typeof rec.customType !== "string" || !rec.customType.startsWith("pi-rollback-")) {
+          continue;
+        }
+        scanBlobReferences(JSON.stringify(rec.data ?? ""), protectedBlobs, manifestBlobs);
       }
     }
   };
@@ -777,7 +810,9 @@ function expandManifestProtectedBlobs(
   protectedBlobs: Set<string>,
 ): void {
   for (const digest of manifestBlobs) {
-    const text = packReadBlobSync(blobRoot, digest).toString("utf8");
+    const raw = packReadBlobIfPresentSync(blobRoot, digest);
+    if (raw === null) continue;
+    const text = raw.toString("utf8");
     BLOB_JSON_RE.lastIndex = 0;
     let match: RegExpExecArray | null;
     while ((match = BLOB_JSON_RE.exec(text)) !== null) {
@@ -844,12 +879,12 @@ function pruneBlobs(
         if (!session.isDirectory() || !HASH.test(session.name)) continue;
         const dir = join(sessions, session.name, "background");
         if (tryLstat(dir)?.isDirectory()) {
-          collectSessionProtectedBlobs(dir, leased, 0, 0, protectedBlobs, manifestBlobs);
+          collectSessionProtectedBlobs(dir, leased, 0, 0, protectedBlobs, manifestBlobs, false);
         }
       }
     }
     if (options.sessionsDir) {
-      collectSessionProtectedBlobs(resolve(options.sessionsDir), leased, now, options.config.retentionMs, protectedBlobs, manifestBlobs);
+      collectSessionProtectedBlobs(resolve(options.sessionsDir), leased, now, options.config.retentionMs, protectedBlobs, manifestBlobs, true);
     }
     expandManifestProtectedBlobs(blobRoot, manifestBlobs, protectedBlobs);
   } catch (error) {

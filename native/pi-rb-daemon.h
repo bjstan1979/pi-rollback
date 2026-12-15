@@ -1006,7 +1006,12 @@ static void pi_handle_rpc(PiDaemonCtx *ctx, const char *req_json, PiSBuf *resp) 
         uint8_t *data = NULL;
         size_t dlen = 0;
         if (!pi_pack_read_whole_bytes(&ctx->pack, digest, &data, &dlen)) {
-            pi_sbuf_adds(resp, "{\"ok\":false,\"error\":\"Corrupt or missing rollback blob\"}");
+            PiPackIndexRec rec;
+            if (!pi_pack_lookup(&ctx->pack, digest, &rec)) {
+                pi_sbuf_adds(resp, "{\"ok\":false,\"not_found\":true,\"error\":\"Corrupt or missing rollback blob\"}");
+            } else {
+                pi_sbuf_adds(resp, "{\"ok\":false,\"corrupt\":true,\"error\":\"Corrupt or missing rollback blob\"}");
+            }
             pi_json_free(&root);
             return;
         }

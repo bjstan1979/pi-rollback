@@ -650,7 +650,7 @@ test("pruneBlobs skips Packfile GC when another active session lease exists", ()
   }
 });
 
-test("pruneBlobs fails closed on unreadable manifestBlob and enforces correct minWasteRatio threshold direction", () => {
+test("pruneBlobs skips missing manifestBlob, fails closed on corrupt manifestBlob, ignores chat text, and enforces minWasteRatio", () => {
   const dir = root();
   const layoutRoot = join(dir, "rollback-snapshots");
   const blobRoot = join(layoutRoot, "blobs");
@@ -660,14 +660,77 @@ test("pruneBlobs fails closed on unreadable manifestBlob and enforces correct mi
   const now = 1_800_000_000_000;
   const freshSec = (now - 5 * 60 * 1000) / 1000;
 
-  // 1. Fail-closed on corrupt/missing manifestBlob in a recent session
-  const unreferenced = storeBlob(Buffer.from("must-survive-corrupt-manifest-scan"), blobRoot);
-  const recentSess = join(sessionsDir, "2026-12-15_corrupt-manifest.jsonl");
+  // 1. Missing manifestBlob (absent from packs/index.log, e.g. cleared blobs/) does NOT block GC
+  const liveBlob = storeBlob(Buffer.from("still-referenced-live-blob"), blobRoot);
+  const reclaimable = storeBlob(Buffer.from("stale-unreferenced-blob-after-blob-reset"), blobRoot);
+  const missingSess = join(sessionsDir, "2026-12-15_missing-manifest.jsonl");
   writeFileSync(
-    recentSess,
-    `${JSON.stringify({ type: "custom", customType: "pi-rollback-mutation", data: { manifestBlob: "f".repeat(64) } })}\n`,
+    missingSess,
+    `${JSON.stringify({ type: "custom", customType: "pi-rollback-mutation", data: { before: { kind: "file", blob: liveBlob }, manifestBlob: "f".repeat(64) } })}\n`,
   );
-  utimesSync(recentSess, freshSec, freshSec);
+  utimesSync(missingSess, freshSec, freshSec);
+
+  const missingReport = pruneSnapshots({
+    layoutRoot,
+    mode: "normal",
+    blobRoot,
+    sessionsDir,
+    config: { enabled: true, retentionMs: 7 * DAY, maxBytes: 1, intervalMs: 0, migrationGraceMs: 0 },
+    dependencies: { now: () => now },
+  });
+  assert.deepEqual(missingReport.errors, []);
+  assert.equal(packReadBlobSync(blobRoot, liveBlob).toString(), "still-referenced-live-blob");
+  assert.throws(() => packVerifyBlobSync(blobRoot, reclaimable), /Corrupt or missing/);
+
+  // 2. Non-rollback chat message mentioning blobs/manifestBlob is ignored -> GC proceeds and does not protect noiseBlob
+  const noiseBlob = storeBlob(Buffer.from("chat-noise-only-unprotected-blob"), blobRoot);
+  const chatSess = join(sessionsDir, "2026-12-15_chat-noise.jsonl");
+  writeFileSync(
+    chatSess,
+    `${JSON.stringify({
+      type: "message",
+      message: {
+        role: "assistant",
+        content: [{ type: "text", text: `debug json: {"manifestBlob":"${"e".repeat(64)}","blob":"${noiseBlob}"}` }],
+      },
+    })}\n`,
+  );
+  utimesSync(chatSess, freshSec, freshSec);
+
+  const chatNoiseReport = pruneSnapshots({
+    layoutRoot,
+    mode: "normal",
+    blobRoot,
+    sessionsDir,
+    config: { enabled: true, retentionMs: 7 * DAY, maxBytes: 1, intervalMs: 0, migrationGraceMs: 0 },
+    dependencies: { now: () => now },
+  });
+  assert.deepEqual(chatNoiseReport.errors, []);
+  assert.throws(() => packVerifyBlobSync(blobRoot, noiseBlob), /Corrupt or missing/);
+
+  // 3. Real corrupt manifestBlob (present in index.log, corrupted CRC/payload in active pack-*.dat) MUST fail closed
+  rmSync(chatSess);
+  const unreferenced = storeBlob(Buffer.from("must-survive-corrupt-manifest-scan"), blobRoot);
+  const corruptManifest = storeBatchManifest(
+    [{ path: "/tmp/corrupt.txt", before: { kind: "missing" }, after: { kind: "file", blob: liveBlob, mode: 0o644 } }],
+    blobRoot,
+  );
+  shutdownAllDaemonsSync();
+  const packsDir = join(blobRoot, "packs");
+  const packFiles = readdirSync(packsDir).filter((name) => /^pack-\d+\.dat$/.test(name)).sort();
+  assert.ok(packFiles.length > 0);
+  const packPath = join(packsDir, packFiles[packFiles.length - 1]!);
+  const packBytes = Buffer.from(readFileSync(packPath));
+  assert.ok(packBytes.length > 0);
+  packBytes[packBytes.length - 1] ^= 0xff;
+  writeFileSync(packPath, packBytes);
+
+  const corruptSess = join(sessionsDir, "2026-12-15_corrupt-manifest.jsonl");
+  writeFileSync(
+    corruptSess,
+    `${JSON.stringify({ type: "custom", customType: "pi-rollback-mutation", data: { manifestBlob: corruptManifest } })}\n`,
+  );
+  utimesSync(corruptSess, freshSec, freshSec);
 
   const corruptReport = pruneSnapshots({
     layoutRoot,
@@ -680,38 +743,42 @@ test("pruneBlobs fails closed on unreadable manifestBlob and enforces correct mi
   assert.match(corruptReport.errors.join("\n"), /Could not scan session blob references/);
   assert.equal(packReadBlobSync(blobRoot, unreferenced).toString(), "must-survive-corrupt-manifest-scan");
 
-  // 2. minWasteRatio threshold: below maxBytes -> 0.25 (small ~10% waste NOT compacted); above maxBytes -> 0.01 (compacted)
-  rmSync(recentSess);
-  const bigKeep = storeBlob(Buffer.from(Array.from({ length: 1024 }, (_, i) => (0x42 + i * 17) & 0xff)), blobRoot);
-  const smallWaste = storeBlob(Buffer.from("tiny-waste-1"), blobRoot);
-  const liveSess = join(sessionsDir, "2026-12-15_live-only.jsonl");
-  writeFileSync(liveSess, `${JSON.stringify({ type: "custom", customType: "pi-rollback-mutation", data: { before: { kind: "file", blob: bigKeep }, after: { kind: "file", blob: unreferenced } } })}\n`);
+  // 4. minWasteRatio threshold: below maxBytes -> 0.25 (small ~10% waste NOT compacted); above maxBytes -> 0.01 (compacted)
+  const ratioDir = root();
+  const ratioLayout = join(ratioDir, "rollback-snapshots");
+  const ratioBlobRoot = join(ratioLayout, "blobs");
+  const ratioSessionsDir = join(ratioDir, "sessions");
+  mkdirSync(ratioSessionsDir, { recursive: true });
+  const bigKeep = storeBlob(Buffer.from(Array.from({ length: 1024 }, (_, i) => (0x42 + i * 17) & 0xff)), ratioBlobRoot);
+  const smallWaste = storeBlob(Buffer.from("tiny-waste-1"), ratioBlobRoot);
+  const liveSess = join(ratioSessionsDir, "2026-12-15_live-only.jsonl");
+  writeFileSync(liveSess, `${JSON.stringify({ type: "custom", customType: "pi-rollback-mutation", data: { before: { kind: "file", blob: bigKeep } } })}\n`);
   utimesSync(liveSess, freshSec, freshSec);
 
   // Under huge maxBytes: waste ratio < 25% -> compaction skipped (smallWaste stays)
   const underCap = pruneSnapshots({
-    layoutRoot,
+    layoutRoot: ratioLayout,
     mode: "normal",
-    blobRoot,
-    sessionsDir,
+    blobRoot: ratioBlobRoot,
+    sessionsDir: ratioSessionsDir,
     config: { enabled: true, retentionMs: 7 * DAY, maxBytes: 100 * 1024 * 1024, intervalMs: 0, migrationGraceMs: 0 },
     dependencies: { now: () => now },
   });
   assert.deepEqual(underCap.errors, []);
   assert.equal(underCap.blobBytesRemoved, 0);
-  assert.equal(packReadBlobSync(blobRoot, smallWaste).toString(), "tiny-waste-1");
+  assert.equal(packReadBlobSync(ratioBlobRoot, smallWaste).toString(), "tiny-waste-1");
 
   // Over small maxBytes (1 byte): waste ratio >= 1% -> compaction runs (smallWaste reclaimed)
   const overCap = pruneSnapshots({
-    layoutRoot,
+    layoutRoot: ratioLayout,
     mode: "normal",
-    blobRoot,
-    sessionsDir,
+    blobRoot: ratioBlobRoot,
+    sessionsDir: ratioSessionsDir,
     config: { enabled: true, retentionMs: 7 * DAY, maxBytes: 1, intervalMs: 0, migrationGraceMs: 0 },
     dependencies: { now: () => now },
   });
   assert.deepEqual(overCap.errors, []);
-  assert.throws(() => packVerifyBlobSync(blobRoot, smallWaste), /Corrupt or missing/);
+  assert.throws(() => packVerifyBlobSync(ratioBlobRoot, smallWaste), /Corrupt or missing/);
 });
 
 test("pruneSnapshots treats native bin directory as reserved without reporting it in skipped", () => {

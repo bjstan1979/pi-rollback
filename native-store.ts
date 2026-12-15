@@ -616,6 +616,16 @@ export function packReadBlobSync(blobRoot: string, digest: string): Buffer {
   return Buffer.from(res.data_b64, "base64");
 }
 
+export function packReadBlobIfPresentSync(blobRoot: string, digest: string): Buffer | null {
+  const res = nativeRpcSync<{ ok: boolean; data_b64?: string; not_found?: boolean; error?: string }>(blobRoot, {
+    op: "read_blob",
+    digest,
+  });
+  if (res.ok && res.data_b64 !== undefined) return Buffer.from(res.data_b64, "base64");
+  if (!res.ok && res.not_found === true) return null;
+  throw new Error(res.error ?? `Corrupt rollback blob: ${digest}`);
+}
+
 export function packVerifyBlobSync(blobRoot: string, digest: string): number {
   const res = nativeRpcSync<{ ok: boolean; bytes?: number; error?: string }>(blobRoot, {
     op: "verify_blob",
