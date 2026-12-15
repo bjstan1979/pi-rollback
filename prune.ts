@@ -757,11 +757,14 @@ function collectSessionProtectedBlobs(
   onlyRollbackCustomEntries = false,
 ): void {
   const rootStat = tryLstat(sessionsDir);
-  if (!rootStat || !rootStat.isDirectory() || rootStat.isSymbolicLink()) return;
+  if (!rootStat) return;
+  // Never follow session links or mistake an incomplete scan for an empty live set.
+  if (rootStat.isSymbolicLink()) throw new Error(`Session directory is a symlink: ${sessionsDir}`);
+  if (!rootStat.isDirectory()) throw new Error(`Expected session directory: ${sessionsDir}`);
   const walk = (dir: string): void => {
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
-      if (entry.isSymbolicLink()) continue;
       const full = join(dir, entry.name);
+      if (entry.isSymbolicLink()) throw new Error(`Cannot scan session symlink: ${full}`);
       if (entry.isDirectory()) {
         walk(full);
         continue;

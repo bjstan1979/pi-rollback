@@ -794,3 +794,33 @@ test("pruneSnapshots treats native bin directory as reserved without reporting i
   assert.equal(report.skipped.includes("bin"), false);
   assert.equal(existsSync(join(layoutRoot, "bin", "pi-rb-cow-test")), true);
 });
+
+for (const location of ["root", "subdirectory", "file"]) {
+  test(`blob GC preserves recent snapshots behind a session ${location} symlink`, () => {
+    const dir = root();
+    const layoutRoot = join(dir, "rollback-snapshots");
+    const blobRoot = join(layoutRoot, "blobs");
+    const sessionsDir = join(dir, "sessions");
+    const actual = join(dir, "actual");
+    mkdirSync(actual);
+    const blob = storeBlob(Buffer.from("recent snapshot"), blobRoot);
+    const session = join(actual, "recent.jsonl");
+    writeFileSync(session, JSON.stringify({
+      type: "custom", customType: "pi-rollback-mutation", data: { before: { kind: "file", blob } },
+    }) + "\n");
+    if (location === "root") {
+      symlinkSync(actual, sessionsDir, "dir");
+    } else {
+      mkdirSync(sessionsDir);
+      if (location === "file") symlinkSync(session, join(sessionsDir, "linked.jsonl"));
+      else symlinkSync(actual, join(sessionsDir, "project"), "dir");
+    }
+
+    const report = pruneSnapshots({
+      layoutRoot, mode: "normal", blobRoot, sessionsDir,
+      config: { enabled: true, retentionMs: DAY, maxBytes: 1, intervalMs: 0, migrationGraceMs: 0 },
+    });
+    assert.equal(packReadBlobSync(blobRoot, blob).toString(), "recent snapshot");
+    assert.match(report.errors.join("\n"), /skipping blob GC.*symlink/i);
+  });
+}
