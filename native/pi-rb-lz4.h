@@ -112,7 +112,8 @@ static size_t pi_lz4_compress(const uint8_t *src, size_t src_len, uint8_t *dst, 
 
     /* Emit trailing literals */
     size_t last_lit = (size_t)(iend - anchor);
-    if (op + 1 + last_lit / 255 + last_lit > oend) return 0;
+    size_t last_lit_extra = last_lit >= 15 ? 1 + (last_lit - 15) / 255 : 0;
+    if ((size_t)(oend - op) < 1 + last_lit_extra + last_lit) return 0;
     if (last_lit >= 15) {
         *op++ = (uint8_t)(15U << 4);
         size_t rem = last_lit - 15;

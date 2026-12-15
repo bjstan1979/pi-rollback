@@ -10,8 +10,10 @@
 
 #include <ctype.h>
 #include <poll.h>
+#include <signal.h>
 #include <sys/inotify.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/un.h>
 
 /* -------------------- Dynamic String Buffer -------------------- */
@@ -411,17 +413,28 @@ typedef struct {
     bool shutdown_requested;
 } PiDaemonCtx;
 
-static PiWatchSession *pi_watch_find_or_add_session(PiDaemonCtx *ctx, const char *session_id) {
+static PiWatchSession *pi_watch_find_session(PiDaemonCtx *ctx, const char *session_id) {
     for (size_t i = 0; i < ctx->session_count; ++i) {
         if (strcmp(ctx->sessions[i].session, session_id) == 0) return &ctx->sessions[i];
     }
+    return NULL;
+}
+
+static PiWatchSession *pi_watch_find_or_add_session(PiDaemonCtx *ctx, const char *session_id) {
+    PiWatchSession *existing = pi_watch_find_session(ctx, session_id);
+    if (existing) return existing;
     if (ctx->session_count == ctx->session_cap) {
-        ctx->session_cap = ctx->session_cap ? ctx->session_cap * 2 : 8;
-        ctx->sessions = realloc(ctx->sessions, ctx->session_cap * sizeof(PiWatchSession));
+        size_t ncap = ctx->session_cap ? ctx->session_cap * 2 : 8;
+        PiWatchSession *ns = realloc(ctx->sessions, ncap * sizeof(PiWatchSession));
+        if (!ns) return NULL;
+        ctx->sessions = ns;
+        ctx->session_cap = ncap;
     }
+    char *copy = strdup(session_id);
+    if (!copy) return NULL;
     PiWatchSession *s = &ctx->sessions[ctx->session_count++];
     memset(s, 0, sizeof(*s));
-    s->session = strdup(session_id);
+    s->session = copy;
     return s;
 }
 
@@ -430,10 +443,15 @@ static bool pi_str_list_add_unique(char ***arr, size_t *cnt, size_t *cap, const 
         if (strcmp((*arr)[i], val) == 0) return false;
     }
     if (*cnt == *cap) {
-        *cap = *cap ? (*cap * 2) : 64;
-        *arr = realloc(*arr, *cap * sizeof(char *));
+        size_t ncap = *cap ? (*cap * 2) : 64;
+        char **na = realloc(*arr, ncap * sizeof(char *));
+        if (!na) return false;
+        *arr = na;
+        *cap = ncap;
     }
-    (*arr)[(*cnt)++] = strdup(val);
+    char *copy = strdup(val);
+    if (!copy) return false;
+    (*arr)[(*cnt)++] = copy;
     return true;
 }
 
@@ -457,12 +475,30 @@ static void pi_watch_add_dir(PiDaemonCtx *ctx, const char *dir) {
         if (ctx->dirs[i].wd == wd) return;
     }
     if (ctx->dir_count == ctx->dir_cap) {
-        ctx->dir_cap = ctx->dir_cap ? ctx->dir_cap * 2 : 64;
-        ctx->dirs = realloc(ctx->dirs, ctx->dir_cap * sizeof(PiWatchDir));
+        size_t ncap = ctx->dir_cap ? ctx->dir_cap * 2 : 64;
+        PiWatchDir *nd = realloc(ctx->dirs, ncap * sizeof(PiWatchDir));
+        if (!nd) return;
+        ctx->dirs = nd;
+        ctx->dir_cap = ncap;
     }
+    char *copy = strdup(dir);
+    if (!copy) return;
     ctx->dirs[ctx->dir_count].wd = wd;
-    ctx->dirs[ctx->dir_count].dir = strdup(dir);
+    ctx->dirs[ctx->dir_count].dir = copy;
     ctx->dir_count += 1;
+}
+
+static void pi_watch_remove_wd(PiDaemonCtx *ctx, int wd) {
+    for (size_t i = 0; i < ctx->dir_count; ++i) {
+        if (ctx->dirs[i].wd == wd) {
+            free(ctx->dirs[i].dir);
+            if (i + 1 < ctx->dir_count) {
+                ctx->dirs[i] = ctx->dirs[ctx->dir_count - 1];
+            }
+            ctx->dir_count -= 1;
+            return;
+        }
+    }
 }
 
 static const char *pi_watch_dir_by_wd(const PiDaemonCtx *ctx, int wd) {
@@ -483,6 +519,9 @@ static void pi_daemon_process_inotify(PiDaemonCtx *ctx) {
         while (off < n) {
             const struct inotify_event *ev = (const struct inotify_event *)(buf + off);
             if (ev->mask & (IN_Q_OVERFLOW | IN_IGNORED)) {
+                if (ev->mask & IN_IGNORED) {
+                    pi_watch_remove_wd(ctx, ev->wd);
+                }
                 for (size_t si = 0; si < ctx->session_count; ++si) {
                     ctx->sessions[si].overflow = true;
                 }
@@ -1009,16 +1048,34 @@ static void pi_handle_rpc(PiDaemonCtx *ctx, const char *req_json, PiSBuf *resp) 
         }
         size_t n = arr->count;
         PiRestoreOp *ops = calloc(n ? n : 1, sizeof(PiRestoreOp));
+        if (!ops) {
+            pi_sbuf_adds(resp, "{\"ok\":false,\"error\":\"Out of memory allocating restore ops\"}");
+            pi_json_free(&root);
+            return;
+        }
         for (size_t i = 0; i < n; ++i) {
             const PiJsonVal *item = &arr->items[i];
             const char *pstr = pi_json_get_str(item, "path");
             const char *kstr = pi_json_get_str(item, "kind");
-            ops[i].path = pstr ? pstr : "";
+            if (!pstr || !pstr[0]) {
+                pi_sbuf_adds(resp, "{\"ok\":false,\"error\":\"Invalid path in restore op\"}");
+                free(ops);
+                pi_json_free(&root);
+                return;
+            }
+            ops[i].path = pstr;
             if (kstr && strcmp(kstr, "missing") == 0) {
                 ops[i].kind = P_ST_MISSING;
             } else if (kstr && strcmp(kstr, "symlink") == 0) {
+                const char *sym_tgt = pi_json_get_str(item, "target");
+                if (!sym_tgt) {
+                    pi_sbuf_adds(resp, "{\"ok\":false,\"error\":\"Missing target for symlink restore op\"}");
+                    free(ops);
+                    pi_json_free(&root);
+                    return;
+                }
                 ops[i].kind = P_ST_SYMLINK;
-                ops[i].symlink_target = pi_json_get_str(item, "target");
+                ops[i].symlink_target = sym_tgt;
             } else if (kstr && strcmp(kstr, "file") == 0) {
                 ops[i].kind = P_ST_FILE;
                 const char *bhex = pi_json_get_str(item, "blob");
@@ -1031,6 +1088,11 @@ static void pi_handle_rpc(PiDaemonCtx *ctx, const char *req_json, PiSBuf *resp) 
                     return;
                 }
                 memcpy(ops[i].blob_hex, bhex, 65);
+            } else {
+                pi_sbuf_adds(resp, "{\"ok\":false,\"error\":\"Invalid kind in restore op\"}");
+                free(ops);
+                pi_json_free(&root);
+                return;
             }
         }
 
@@ -1048,9 +1110,13 @@ static void pi_handle_rpc(PiDaemonCtx *ctx, const char *req_json, PiSBuf *resp) 
                 pi_restore_worker(&work);
             } else {
                 pthread_t *th = calloc(nt, sizeof(pthread_t));
-                for (size_t t = 0; t < nt; ++t) pthread_create(&th[t], NULL, pi_restore_worker, &work);
-                for (size_t t = 0; t < nt; ++t) pthread_join(th[t], NULL);
-                free(th);
+                if (!th) {
+                    pi_restore_worker(&work);
+                } else {
+                    for (size_t t = 0; t < nt; ++t) pthread_create(&th[t], NULL, pi_restore_worker, &work);
+                    for (size_t t = 0; t < nt; ++t) pthread_join(th[t], NULL);
+                    free(th);
+                }
             }
 
             const char *first_err = NULL;
@@ -1076,9 +1142,13 @@ static void pi_handle_rpc(PiDaemonCtx *ctx, const char *req_json, PiSBuf *resp) 
                 pi_restore_worker(&work);
             } else {
                 pthread_t *th = calloc(nt, sizeof(pthread_t));
-                for (size_t t = 0; t < nt; ++t) pthread_create(&th[t], NULL, pi_restore_worker, &work);
-                for (size_t t = 0; t < nt; ++t) pthread_join(th[t], NULL);
-                free(th);
+                if (!th) {
+                    pi_restore_worker(&work);
+                } else {
+                    for (size_t t = 0; t < nt; ++t) pthread_create(&th[t], NULL, pi_restore_worker, &work);
+                    for (size_t t = 0; t < nt; ++t) pthread_join(th[t], NULL);
+                    free(th);
+                }
             }
             pthread_mutex_destroy(&work.mu);
             pthread_mutex_destroy(&work.dir_mu);
@@ -1156,6 +1226,12 @@ static void pi_handle_rpc(PiDaemonCtx *ctx, const char *req_json, PiSBuf *resp) 
         }
         pthread_mutex_lock(&ctx->watch_mu);
         PiWatchSession *s = pi_watch_find_or_add_session(ctx, session);
+        if (!s) {
+            pthread_mutex_unlock(&ctx->watch_mu);
+            pi_sbuf_adds(resp, "{\"ok\":false,\"error\":\"out of memory\"}");
+            pi_json_free(&root);
+            return;
+        }
         for (size_t i = 0; i < arr->count; ++i) {
             if (arr->items[i].type != PJ_STR || !arr->items[i].sval[0]) continue;
             const char *fp = arr->items[i].sval;
@@ -1185,7 +1261,13 @@ static void pi_handle_rpc(PiDaemonCtx *ctx, const char *req_json, PiSBuf *resp) 
         }
         pi_daemon_process_inotify(ctx);
         pthread_mutex_lock(&ctx->watch_mu);
-        PiWatchSession *s = pi_watch_find_or_add_session(ctx, session);
+        PiWatchSession *s = pi_watch_find_session(ctx, session);
+        if (!s) {
+            pthread_mutex_unlock(&ctx->watch_mu);
+            pi_sbuf_adds(resp, "{\"ok\":true,\"overflow\":true,\"unknown_session\":true,\"dirty\":[]}");
+            pi_json_free(&root);
+            return;
+        }
         pi_sbuf_adds(resp, "{\"ok\":true,\"overflow\":");
         pi_sbuf_adds(resp, s->overflow ? "true" : "false");
         pi_sbuf_adds(resp, ",\"dirty\":[");
@@ -1252,9 +1334,15 @@ static int pi_run_pack_op_cli(const char *blob_root) {
     PiSBuf in;
     pi_sbuf_init(&in, 4096);
     char chunk[8192];
-    ssize_t n;
-    while ((n = read(STDIN_FILENO, chunk, sizeof(chunk))) > 0) {
-        pi_sbuf_append(&in, chunk, (size_t)n);
+    for (;;) {
+        ssize_t n = read(STDIN_FILENO, chunk, sizeof(chunk));
+        if (n > 0) {
+            pi_sbuf_append(&in, chunk, (size_t)n);
+        } else if (n == 0) {
+            break;
+        } else if (errno != EINTR) {
+            break;
+        }
     }
     PiSBuf out;
     pi_sbuf_init(&out, 4096);
@@ -1290,12 +1378,20 @@ static void pi_daemon_close_client(PiDaemonClient *c) {
     c->rcap = 0;
 }
 
+static volatile sig_atomic_t pi_daemon_sig_stop = 0;
+
+static void pi_daemon_signal_handler(int sig) {
+    (void)sig;
+    pi_daemon_sig_stop = 1;
+}
+
 static int pi_run_daemon_server(const char *blob_root, const char *sock_path, int idle_sec) {
     if (!blob_root || !sock_path || strlen(sock_path) >= sizeof(((struct sockaddr_un *)0)->sun_path)) {
         fprintf(stderr, "Invalid daemon args\n");
         return 2;
     }
 
+    pi_daemon_sig_stop = 0;
     PiDaemonCtx ctx;
     memset(&ctx, 0, sizeof(ctx));
     pthread_mutex_init(&ctx.watch_mu, NULL);
@@ -1311,7 +1407,7 @@ static int pi_run_daemon_server(const char *blob_root, const char *sock_path, in
     char *sl = strrchr(sdir, '/');
     if (sl && sl != sdir) { *sl = '\0'; pi_pack_mkdir_p(&ctx.pack, sdir, 0700); }
 
-    /* Single-instance lock on <sock>.lock */
+    /* Single-instance lock on <sock>.lock (never unlinked so flock identity stays stable) */
     char lock_path[PATH_MAX + 8];
     snprintf(lock_path, sizeof(lock_path), "%s.lock", sock_path);
     int lfd = open(lock_path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
@@ -1329,7 +1425,10 @@ static int pi_run_daemon_server(const char *blob_root, const char *sock_path, in
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
     snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sock_path);
-    if (bind(srv, (struct sockaddr *)&addr, sizeof(addr)) != 0 || chmod(sock_path, 0600) != 0 || listen(srv, 32) != 0) {
+    mode_t prev_umask = umask(0077);
+    int bind_rc = bind(srv, (struct sockaddr *)&addr, sizeof(addr));
+    umask(prev_umask);
+    if (bind_rc != 0 || chmod(sock_path, 0600) != 0 || listen(srv, 32) != 0) {
         close(srv);
         unlink(sock_path);
         close(lfd);
@@ -1338,6 +1437,12 @@ static int pi_run_daemon_server(const char *blob_root, const char *sock_path, in
     }
 
     signal(SIGPIPE, SIG_IGN);
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = pi_daemon_signal_handler;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGINT, &sa, NULL);
 
     PiDaemonClient clients[PI_DAEMON_MAX_CLIENTS];
     for (int i = 0; i < PI_DAEMON_MAX_CLIENTS; ++i) {
@@ -1349,7 +1454,7 @@ static int pi_run_daemon_server(const char *blob_root, const char *sock_path, in
     clock_gettime(CLOCK_MONOTONIC, &ts);
     int64_t last_active_ms = (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 
-    while (!ctx.shutdown_requested) {
+    while (!ctx.shutdown_requested && !pi_daemon_sig_stop) {
         struct pollfd pfds[2 + PI_DAEMON_MAX_CLIENTS];
         int map_idx[2 + PI_DAEMON_MAX_CLIENTS];
         int nfds = 0;
@@ -1394,14 +1499,19 @@ static int pi_run_daemon_server(const char *blob_root, const char *sock_path, in
                         close(cfd);
                         continue;
                     }
+                    struct timeval io_tv = { .tv_sec = 5, .tv_usec = 0 };
+                    if (setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &io_tv, sizeof(io_tv)) != 0) {}
+                    if (setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &io_tv, sizeof(io_tv)) != 0) {}
                     int slot = -1;
                     for (int k = 0; k < PI_DAEMON_MAX_CLIENTS; ++k) {
                         if (clients[k].fd < 0) { slot = k; break; }
                     }
                     if (slot < 0) { close(cfd); continue; }
+                    uint8_t *rbuf = malloc(16384);
+                    if (!rbuf) { close(cfd); continue; }
                     clients[slot].fd = cfd;
                     clients[slot].rcap = 16384;
-                    clients[slot].rbuf = malloc(clients[slot].rcap);
+                    clients[slot].rbuf = rbuf;
                     clients[slot].rlen = 0;
                     last_active_ms = now_ms;
                 }
@@ -1411,7 +1521,10 @@ static int pi_run_daemon_server(const char *blob_root, const char *sock_path, in
                 PiDaemonClient *c = &clients[map_idx[p]];
                 if (c->fd < 0) continue;
                 uint8_t tmp[16384];
-                ssize_t nr = read(c->fd, tmp, sizeof(tmp));
+                ssize_t nr;
+                do {
+                    nr = read(c->fd, tmp, sizeof(tmp));
+                } while (nr < 0 && errno == EINTR);
                 if (nr <= 0) {
                     pi_daemon_close_client(c);
                     continue;
@@ -1479,7 +1592,6 @@ static int pi_run_daemon_server(const char *blob_root, const char *sock_path, in
     close(srv);
     unlink(sock_path);
     close(lfd);
-    unlink(lock_path);
     pi_pack_store_close(&ctx.pack);
     pthread_mutex_destroy(&ctx.watch_mu);
     return 0;

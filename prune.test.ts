@@ -627,3 +627,89 @@ test("a detached background journal protects old pre-images until the session st
   assert.equal(packReadBlobSync(blobRoot, digest).toString(), "background pre-image");
   assert.throws(() => packVerifyBlobSync(blobRoot, decoy), /Corrupt or missing/);
 });
+
+test("pruneBlobs skips Packfile GC when another active session lease exists", () => {
+  const layoutRoot = root();
+  const blobRoot = join(layoutRoot, "blobs");
+  const unreferenced = storeBlob(Buffer.from("decoy-in-use-by-active-sibling-cow"), blobRoot);
+  const otherCandidate = "sessions/" + "c".repeat(24);
+  const lease = createLease(layoutRoot, "normal", otherCandidate, { pid: process.pid });
+  try {
+    const report = pruneSnapshots({
+      layoutRoot,
+      mode: "normal",
+      currentCandidate: "sessions/" + "d".repeat(24),
+      blobRoot,
+      config: { enabled: true, retentionMs: DAY, maxBytes: 1, intervalMs: 0, migrationGraceMs: 0 },
+    });
+    assert.deepEqual(report.errors, []);
+    assert.equal(report.blobsRemoved, undefined);
+    assert.equal(packReadBlobSync(blobRoot, unreferenced).toString(), "decoy-in-use-by-active-sibling-cow");
+  } finally {
+    releaseLease(lease);
+  }
+});
+
+test("pruneBlobs fails closed on unreadable manifestBlob and enforces correct minWasteRatio threshold direction", () => {
+  const dir = root();
+  const layoutRoot = join(dir, "rollback-snapshots");
+  const blobRoot = join(layoutRoot, "blobs");
+  const sessionsDir = join(dir, "sessions");
+  mkdirSync(sessionsDir, { recursive: true });
+
+  const now = 1_800_000_000_000;
+  const freshSec = (now - 5 * 60 * 1000) / 1000;
+
+  // 1. Fail-closed on corrupt/missing manifestBlob in a recent session
+  const unreferenced = storeBlob(Buffer.from("must-survive-corrupt-manifest-scan"), blobRoot);
+  const recentSess = join(sessionsDir, "2026-12-15_corrupt-manifest.jsonl");
+  writeFileSync(
+    recentSess,
+    `${JSON.stringify({ type: "custom", customType: "pi-rollback-mutation", data: { manifestBlob: "f".repeat(64) } })}\n`,
+  );
+  utimesSync(recentSess, freshSec, freshSec);
+
+  const corruptReport = pruneSnapshots({
+    layoutRoot,
+    mode: "normal",
+    blobRoot,
+    sessionsDir,
+    config: { enabled: true, retentionMs: 7 * DAY, maxBytes: 1, intervalMs: 0, migrationGraceMs: 0 },
+    dependencies: { now: () => now },
+  });
+  assert.match(corruptReport.errors.join("\n"), /Could not scan session blob references/);
+  assert.equal(packReadBlobSync(blobRoot, unreferenced).toString(), "must-survive-corrupt-manifest-scan");
+
+  // 2. minWasteRatio threshold: below maxBytes -> 0.25 (small ~10% waste NOT compacted); above maxBytes -> 0.01 (compacted)
+  rmSync(recentSess);
+  const bigKeep = storeBlob(Buffer.from(Array.from({ length: 1024 }, (_, i) => (0x42 + i * 17) & 0xff)), blobRoot);
+  const smallWaste = storeBlob(Buffer.from("tiny-waste-1"), blobRoot);
+  const liveSess = join(sessionsDir, "2026-12-15_live-only.jsonl");
+  writeFileSync(liveSess, `${JSON.stringify({ type: "custom", customType: "pi-rollback-mutation", data: { before: { kind: "file", blob: bigKeep }, after: { kind: "file", blob: unreferenced } } })}\n`);
+  utimesSync(liveSess, freshSec, freshSec);
+
+  // Under huge maxBytes: waste ratio < 25% -> compaction skipped (smallWaste stays)
+  const underCap = pruneSnapshots({
+    layoutRoot,
+    mode: "normal",
+    blobRoot,
+    sessionsDir,
+    config: { enabled: true, retentionMs: 7 * DAY, maxBytes: 100 * 1024 * 1024, intervalMs: 0, migrationGraceMs: 0 },
+    dependencies: { now: () => now },
+  });
+  assert.deepEqual(underCap.errors, []);
+  assert.equal(underCap.blobBytesRemoved, 0);
+  assert.equal(packReadBlobSync(blobRoot, smallWaste).toString(), "tiny-waste-1");
+
+  // Over small maxBytes (1 byte): waste ratio >= 1% -> compaction runs (smallWaste reclaimed)
+  const overCap = pruneSnapshots({
+    layoutRoot,
+    mode: "normal",
+    blobRoot,
+    sessionsDir,
+    config: { enabled: true, retentionMs: 7 * DAY, maxBytes: 1, intervalMs: 0, migrationGraceMs: 0 },
+    dependencies: { now: () => now },
+  });
+  assert.deepEqual(overCap.errors, []);
+  assert.throws(() => packVerifyBlobSync(blobRoot, smallWaste), /Corrupt or missing/);
+});

@@ -11,7 +11,7 @@ import {
   type Stats,
 } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { isWithin, writeAtomicFile } from "./journal.js";
+import { clearFileStateCache, isWithin, writeAtomicFile } from "./journal.js";
 import { packGcCompactSync, packReadBlobSync } from "./native-store.js";
 
 const HASH = /^[0-9a-f]{24}$/;
@@ -777,18 +777,25 @@ function expandManifestProtectedBlobs(
   protectedBlobs: Set<string>,
 ): void {
   for (const digest of manifestBlobs) {
-    let text: string;
-    try {
-      text = packReadBlobSync(blobRoot, digest).toString("utf8");
-    } catch {
-      continue;
-    }
+    const text = packReadBlobSync(blobRoot, digest).toString("utf8");
     BLOB_JSON_RE.lastIndex = 0;
     let match: RegExpExecArray | null;
     while ((match = BLOB_JSON_RE.exec(text)) !== null) {
       protectedBlobs.add(match[1]!);
     }
   }
+}
+
+function measurePackBytes(blobRoot: string): number {
+  const packsDir = join(blobRoot, "packs");
+  if (!tryLstat(packsDir)?.isDirectory()) return 0;
+  let total = 0;
+  for (const entry of readdirSync(packsDir, { withFileTypes: true })) {
+    if (!entry.isFile() || !/^pack-\d+\.dat$/.test(entry.name)) continue;
+    const st = tryLstat(join(packsDir, entry.name));
+    if (st?.isFile()) total += st.size;
+  }
+  return total;
 }
 
 function pruneBlobs(
@@ -809,6 +816,23 @@ function pruneBlobs(
   assertSafeLayoutRoot(blobRoot);
   if (!existsSync(join(blobRoot, "packs", "index.log"))) return;
 
+  const packBytes = measurePackBytes(blobRoot);
+  const dependencies = options.dependencies ?? {};
+  try {
+    const currentLeases = activeLeases(layoutRoot, options.mode, dependencies);
+    const otherActive = [...currentLeases].some((item) => item !== options.currentCandidate);
+    if (otherActive) {
+      report.remainingBlobBytes = packBytes;
+      report.remainingBytes += packBytes;
+      return;
+    }
+  } catch (error) {
+    report.errors.push(`Could not check active rollback leases before blob GC (skipping blob GC): ${String(error)}`);
+    report.remainingBlobBytes = packBytes;
+    report.remainingBytes += packBytes;
+    return;
+  }
+
   const protectedBlobs = new Set<string>(options.protectedBlobs ?? []);
   const manifestBlobs = new Set<string>();
   // Background pre-images may exist for hours before any Pi process
@@ -826,20 +850,26 @@ function pruneBlobs(
     }
     if (options.sessionsDir) {
       collectSessionProtectedBlobs(resolve(options.sessionsDir), leased, now, options.config.retentionMs, protectedBlobs, manifestBlobs);
-      expandManifestProtectedBlobs(blobRoot, manifestBlobs, protectedBlobs);
     }
+    expandManifestProtectedBlobs(blobRoot, manifestBlobs, protectedBlobs);
   } catch (error) {
     report.errors.push(`Could not scan session blob references (skipping blob GC): ${String(error)}`);
+    report.remainingBlobBytes = packBytes;
+    report.remainingBytes += packBytes;
     return;
   }
 
-  const minWasteRatio = options.config.maxBytes > 0 && report.remainingBytes < options.config.maxBytes ? 0.01 : 0.25;
+  const totalBefore = report.remainingBytes + packBytes;
+  const minWasteRatio = options.config.maxBytes > 0 && totalBefore >= options.config.maxBytes ? 0.01 : 0.25;
   const gc = packGcCompactSync(blobRoot, [...protectedBlobs], minWasteRatio);
   if (!gc.ok) {
     report.errors.push(`Packfile GC failed: ${gc.error ?? "unknown error"}`);
+    report.remainingBlobBytes = packBytes;
+    report.remainingBytes += packBytes;
     return;
   }
 
+  clearFileStateCache();
   report.blobsRemoved = gc.removed_objs;
   report.blobBytesRemoved = gc.removed_bytes;
   report.remainingBlobBytes = Math.max(0, gc.remaining_bytes);

@@ -134,11 +134,32 @@ export function storeBlob(content: Buffer, blobRoot = defaultBlobRoot(), _option
  * file was not modified within RACY_WINDOW_MS of the hash (the same "racy clean"
  * rule Git applies to its index), so same-second rewrites are always re-hashed.
  */
-interface StatMemo { dev: number; ino: number; size: number; mode: number; mtimeMs: number; ctimeMs: number; hashedAt: number; blob: string }
+interface StatMemo {
+  dev: number;
+  ino: number;
+  size: number;
+  mode: number;
+  mtimeMs: number;
+  ctimeMs: number;
+  hashedAt: number;
+  blob: string;
+  indexDev?: number;
+  indexIno?: number;
+}
 const statMemo = new Map<string, StatMemo>();
 const STAT_MEMO_LIMIT = 65_536;
 const MANIFEST_MEMO_LIMIT = 256;
 const RACY_WINDOW_MS = 2_000;
+
+function packIndexIdentity(blobRoot: string): { dev: number; ino: number } | undefined {
+  try {
+    const st = lstatSync(join(blobRoot, "packs", "index.log"), { throwIfNoEntry: false });
+    if (!st || !st.isFile()) return undefined;
+    return { dev: st.dev, ino: st.ino };
+  } catch {
+    return undefined;
+  }
+}
 
 export interface ManifestFileChange {
   path: string;
@@ -312,6 +333,7 @@ export function seedStatMemo(
   info: { dev: number; ino: number; size: number; mode: number; mtimeMs: number; ctimeMs: number; blob: string },
   hashedAt = Date.now(),
 ): void {
+  const idx = packIndexIdentity(blobRoot);
   const key = `${blobRoot}\0${path}`;
   if (statMemo.size >= STAT_MEMO_LIMIT && !statMemo.has(key)) {
     const oldest = statMemo.keys().next().value;
@@ -326,6 +348,8 @@ export function seedStatMemo(
     ctimeMs: info.ctimeMs,
     hashedAt,
     blob: info.blob,
+    indexDev: idx?.dev,
+    indexIno: idx?.ino,
   });
 }
 
@@ -342,8 +366,12 @@ export function captureFileState(path: string, blobRoot = defaultBlobRoot(), _op
   const mode = stat.mode & 0o777;
   const key = `${blobRoot}\0${path}`;
   const memo = statMemo.get(key);
+  const idx = memo ? packIndexIdentity(blobRoot) : undefined;
   if (
     memo
+    && idx !== undefined
+    && memo.indexDev === idx.dev
+    && memo.indexIno === idx.ino
     && memo.dev === stat.dev && memo.ino === stat.ino && memo.size === stat.size && memo.mode === mode
     && memo.mtimeMs === stat.mtimeMs && memo.ctimeMs === stat.ctimeMs
     && memo.hashedAt - stat.mtimeMs > RACY_WINDOW_MS

@@ -145,10 +145,10 @@ static void strset_init(StrSet *set, size_t cap) {
     set->keys = calloc(set->cap, sizeof(char *));
 }
 
-static void strset_grow(StrSet *set) {
+static bool strset_grow(StrSet *set) {
     size_t ncap = set->cap * 2;
     char **nkeys = calloc(ncap, sizeof(char *));
-    if (!nkeys) return;
+    if (!nkeys) return false;
     for (size_t i = 0; i < set->cap; ++i) {
         if (!set->keys[i]) continue;
         size_t idx = (size_t)(fnv1a(set->keys[i]) & (ncap - 1));
@@ -158,6 +158,7 @@ static void strset_grow(StrSet *set) {
     free(set->keys);
     set->keys = nkeys;
     set->cap = ncap;
+    return true;
 }
 
 static bool strset_has(const StrSet *set, const char *s) {
@@ -215,7 +216,9 @@ static void strset_clear_prefix(StrSet *set, const char *prefix) {
         /* Rehash cleanly when prefix entries were pruned */
         size_t cap = set->cap;
         char **old = set->keys;
-        set->keys = calloc(cap, sizeof(char *));
+        char **fresh = calloc(cap, sizeof(char *));
+        if (!fresh) return;
+        set->keys = fresh;
         set->len = 0;
         for (size_t i = 0; i < cap; ++i) {
             if (!old[i]) continue;
@@ -229,13 +232,18 @@ static void strset_clear_prefix(StrSet *set, const char *prefix) {
 }
 
 static bool strset_add(StrSet *set, const char *s) {
-    if ((set->len + 1) * 10 >= set->cap * 7) strset_grow(set);
+    if (!set->keys) return false;
+    if ((set->len + 1) * 10 >= set->cap * 7) {
+        if (!strset_grow(set)) return false;
+    }
     size_t idx = (size_t)(fnv1a(s) & (set->cap - 1));
     while (set->keys[idx]) {
         if (strcmp(set->keys[idx], s) == 0) return false;
         idx = (idx + 1) & (set->cap - 1);
     }
-    set->keys[idx] = strdup(s);
+    char *copy = strdup(s);
+    if (!copy) return false;
+    set->keys[idx] = copy;
     set->len += 1;
     return true;
 }
@@ -432,11 +440,22 @@ static void record_gap(const char *reason, const char *detail) {
         return;
     }
     if (G.gap_count == G.gap_cap) {
-        G.gap_cap = G.gap_cap ? G.gap_cap * 2 : 16;
-        G.gaps = realloc(G.gaps, G.gap_cap * sizeof(GapRecord));
+        size_t ncap = G.gap_cap ? G.gap_cap * 2 : 16;
+        GapRecord *ng = realloc(G.gaps, ncap * sizeof(GapRecord));
+        if (!ng) { pthread_mutex_unlock(&G.gap_mu); return; }
+        G.gaps = ng;
+        G.gap_cap = ncap;
     }
-    G.gaps[G.gap_count].reason = strdup(reason);
-    G.gaps[G.gap_count].detail = strdup(detail);
+    char *r_copy = strdup(reason);
+    char *d_copy = strdup(detail);
+    if (!r_copy || !d_copy) {
+        free(r_copy);
+        free(d_copy);
+        pthread_mutex_unlock(&G.gap_mu);
+        return;
+    }
+    G.gaps[G.gap_count].reason = r_copy;
+    G.gaps[G.gap_count].detail = d_copy;
     G.gap_count += 1;
     journal_event("gap", detail, NULL);
     pthread_mutex_unlock(&G.gap_mu);
@@ -445,10 +464,15 @@ static void record_gap(const char *reason, const char *detail) {
 static void record_created_dir(const char *path) {
     if (!strset_add(&G.created_dir_set, path)) return;
     if (G.created_dir_count == G.created_dir_cap) {
-        G.created_dir_cap = G.created_dir_cap ? G.created_dir_cap * 2 : 32;
-        G.created_dirs = realloc(G.created_dirs, G.created_dir_cap * sizeof(char *));
+        size_t ncap = G.created_dir_cap ? G.created_dir_cap * 2 : 32;
+        char **nd = realloc(G.created_dirs, ncap * sizeof(char *));
+        if (!nd) return;
+        G.created_dirs = nd;
+        G.created_dir_cap = ncap;
     }
-    G.created_dirs[G.created_dir_count++] = strdup(path);
+    char *copy = strdup(path);
+    if (!copy) return;
+    G.created_dirs[G.created_dir_count++] = copy;
     journal_event("dir", path, NULL);
 }
 
@@ -463,17 +487,31 @@ static size_t push_snapshot(
 ) {
     pthread_mutex_lock(&G.records_mu);
     if (G.record_count == G.record_cap) {
-        G.record_cap = G.record_cap ? G.record_cap * 2 : 64;
-        G.records = realloc(G.records, G.record_cap * sizeof(SnapshotRecord));
+        size_t ncap = G.record_cap ? G.record_cap * 2 : 64;
+        SnapshotRecord *nr = realloc(G.records, ncap * sizeof(SnapshotRecord));
+        if (!nr) {
+            pthread_mutex_unlock(&G.records_mu);
+            return SIZE_MAX;
+        }
+        G.records = nr;
+        G.record_cap = ncap;
+    }
+    char *path_copy = strdup(path);
+    char *sym_copy = symlink_target ? strdup(symlink_target) : NULL;
+    if (!path_copy || (symlink_target && !sym_copy)) {
+        free(path_copy);
+        free(sym_copy);
+        pthread_mutex_unlock(&G.records_mu);
+        return SIZE_MAX;
     }
     size_t idx = G.record_count++;
     SnapshotRecord *rec = &G.records[idx];
     memset(rec, 0, sizeof(*rec));
-    rec->path = strdup(path);
+    rec->path = path_copy;
     rec->kind = kind;
     if (blob) memcpy(rec->blob, blob, 65);
     rec->mode = mode;
-    rec->symlink_target = symlink_target ? strdup(symlink_target) : NULL;
+    rec->symlink_target = sym_copy;
     if (st && kind == STATE_FILE) {
         rec->has_stat = true;
         rec->dev = (uint64_t)st->st_dev;
@@ -830,12 +868,19 @@ static void snapshot_path_before(const char *path) {
         }
 
         int in_fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-        if (in_fd < 0) return;
+        if (in_fd < 0) {
+            record_gap("blob-failed", path);
+            return;
+        }
 
         if (fsz < PI_PACK_CHUNK_THRESHOLD) {
             size_t sz = (size_t)fsz;
             uint8_t *buf = sz > 0 ? malloc(sz) : NULL;
-            if (sz > 0 && !buf) { close(in_fd); return; }
+            if (sz > 0 && !buf) {
+                close(in_fd);
+                record_gap("blob-failed", path);
+                return;
+            }
             size_t got = 0;
             bool r_ok = true;
             while (got < sz) {
@@ -849,8 +894,17 @@ static void snapshot_path_before(const char *path) {
                 got += (size_t)r;
             }
             close(in_fd);
-            if (!r_ok) { free(buf); return; }
+            if (!r_ok) {
+                free(buf);
+                record_gap("blob-failed", path);
+                return;
+            }
             size_t idx = push_snapshot(path, STATE_FILE, NULL, (unsigned int)(st.st_mode & 0777), NULL, &st, true);
+            if (idx == SIZE_MAX) {
+                free(buf);
+                record_gap("blob-failed", path);
+                return;
+            }
             enqueue_archive_task(idx, buf, got, -1);
             return;
         }
@@ -862,11 +916,16 @@ static void snapshot_path_before(const char *path) {
         snprintf(sname, sizeof(sname), ".stg-%d-%llu", (int)getpid(), (unsigned long long)G.temp_seq);
         if (!pi_pack_join2(G.staging_dir, sname, stg, sizeof(stg))) {
             close(in_fd);
+            record_gap("blob-failed", path);
             return;
         }
         int out_fd = open(stg, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
         unlink(stg);
-        if (out_fd < 0) { close(in_fd); return; }
+        if (out_fd < 0) {
+            close(in_fd);
+            record_gap("blob-failed", path);
+            return;
+        }
 
         bool cloned = false;
         if (!G.ficlone_unsupported) {
@@ -912,8 +971,17 @@ static void snapshot_path_before(const char *path) {
             }
         }
         close(in_fd);
-        if (!copy_ok) { close(out_fd); return; }
+        if (!copy_ok) {
+            close(out_fd);
+            record_gap("blob-failed", path);
+            return;
+        }
         size_t idx = push_snapshot(path, STATE_FILE, NULL, (unsigned int)(st.st_mode & 0777), NULL, &st, true);
+        if (idx == SIZE_MAX) {
+            close(out_fd);
+            record_gap("blob-failed", path);
+            return;
+        }
         enqueue_archive_task(idx, NULL, (size_t)fsz, out_fd);
         return;
     }
@@ -1000,8 +1068,7 @@ static bool read_tracee_string(int notif_fd, uint64_t id, pid_t pid, uint64_t ad
         }
         pos += (size_t)n;
     }
-    out[out_sz - 1] = '\0';
-    return notif_still_valid(notif_fd, id);
+    return false; /* Path truncated or unterminated (>= out_sz) */
 }
 
 /* Lexically normalize an absolute path (resolving . and ..) without following symlinks. */
@@ -1103,7 +1170,9 @@ static bool canonicalize_path(const char *abs_in, bool follow_final, char *out, 
     return false;
 }
 
-static bool resolve_fd_path(pid_t pid, int fd, char *out, size_t out_sz) {
+static bool resolve_fd_path(int notif_fd, uint64_t id, pid_t pid, int fd, char *out, size_t out_sz) {
+    if (out_sz < 2) return false;
+    if (!notif_still_valid(notif_fd, id)) return false;
     char proc_link[128];
     if (fd == AT_FDCWD) {
         snprintf(proc_link, sizeof(proc_link), "/proc/%d/cwd", (int)pid);
@@ -1117,9 +1186,10 @@ static bool resolve_fd_path(pid_t pid, int fd, char *out, size_t out_sz) {
         }
         return false;
     }
+    if ((size_t)n >= out_sz - 1) return false;
     out[n] = '\0';
     if (out[0] != '/') return false;
-    return true;
+    return notif_still_valid(notif_fd, id);
 }
 
 static bool resolve_tracee_path(
@@ -1140,7 +1210,7 @@ static bool resolve_tracee_path(
         snprintf(combined, sizeof(combined), "%s", raw);
     } else {
         char base[PATH_MAX];
-        if (!resolve_fd_path(pid, dirfd, base, sizeof(base))) return false;
+        if (!resolve_fd_path(notif_fd, id, pid, dirfd, base, sizeof(base))) return false;
         int n = snprintf(combined, sizeof(combined), "%s/%s",
                          strcmp(base, "/") == 0 ? "" : base, raw);
         if (n <= 0 || (size_t)n >= sizeof(combined)) return false;
@@ -1289,10 +1359,22 @@ static void handle_syscall(int notif_fd, uint64_t id, pid_t pid, int nr, const u
                     }
                 } else {
                     snapshot_path_before(path);
-                    if (got_new) snapshot_path_before(path2);
+                    if (got_new) {
+                        struct stat dst_st;
+                        if (lstat(path2, &dst_st) == 0 && S_ISDIR(dst_st.st_mode)) {
+                            snapshot_dir_tree_before(path2, 0);
+                        } else {
+                            snapshot_path_before(path2);
+                        }
+                    }
                 }
             } else if (got_new) {
-                snapshot_path_before(path2);
+                struct stat dst_st;
+                if (lstat(path2, &dst_st) == 0 && S_ISDIR(dst_st.st_mode)) {
+                    snapshot_dir_tree_before(path2, 0);
+                } else {
+                    snapshot_path_before(path2);
+                }
             }
             if (got_old) strset_clear_prefix(&G.seen_abs_raw, path);
             if (got_new) strset_clear_prefix(&G.seen_abs_raw, path2);
@@ -1355,8 +1437,12 @@ static void handle_syscall(int notif_fd, uint64_t id, pid_t pid, int nr, const u
             return;
         }
         case __NR_ftruncate:
-        case __NR_fchmod: {
-            if (resolve_fd_path(pid, (int)a[0], path, sizeof(path))) {
+        case __NR_fchmod:
+#ifdef __NR_fallocate
+        case __NR_fallocate:
+#endif
+        {
+            if (resolve_fd_path(notif_fd, id, pid, (int)a[0], path, sizeof(path))) {
                 char canon[PATH_MAX];
                 if (canonicalize_path(path, true, canon, sizeof(canon))) {
                     snapshot_path_before(canon);
@@ -1479,6 +1565,9 @@ static int install_seccomp_filter(uint32_t trap_action, unsigned int flags) {
         __NR_linkat,
         __NR_truncate,
         __NR_ftruncate,
+#ifdef __NR_fallocate
+        __NR_fallocate,
+#endif
 #ifdef __NR_chmod
         __NR_chmod,
 #endif
@@ -1954,10 +2043,10 @@ typedef struct {
     size_t count;
 } PidList;
 
-static void pidlist_grow(PidList *list) {
+static bool pidlist_grow(PidList *list) {
     size_t ncap = list->cap ? list->cap * 2 : 64;
     pid_t *ns = calloc(ncap, sizeof(pid_t));
-    if (!ns) return;
+    if (!ns) return false;
     for (size_t i = 0; i < list->cap; ++i) {
         pid_t v = list->slots[i];
         if (v <= 0) continue;
@@ -1968,18 +2057,22 @@ static void pidlist_grow(PidList *list) {
     free(list->slots);
     list->slots = ns;
     list->cap = ncap;
+    return true;
 }
 
-static void pidlist_add(PidList *list, pid_t tid) {
-    if (tid <= 0) return;
-    if ((list->count + 1) * 10 >= list->cap * 7) pidlist_grow(list);
+static bool pidlist_add(PidList *list, pid_t tid) {
+    if (tid <= 0) return false;
+    if (!list->slots || (list->count + 1) * 10 >= list->cap * 7) {
+        if (!pidlist_grow(list)) return false;
+    }
     size_t idx = ((uint64_t)(uint32_t)tid * 2654435761ULL) & (list->cap - 1);
     while (list->slots[idx] > 0) {
-        if (list->slots[idx] == tid) return;
+        if (list->slots[idx] == tid) return false;
         idx = (idx + 1) & (list->cap - 1);
     }
     list->slots[idx] = tid;
     list->count += 1;
+    return true;
 }
 
 static void pidlist_remove(PidList *list, pid_t tid) {
@@ -2108,11 +2201,8 @@ static int run_trace_backend(int cmd_idx, char **argv) {
         return 125;
     }
 
-    StrSet seen_tids;
-    strset_init(&seen_tids, 64);
-    char tid_key[32];
-    snprintf(tid_key, sizeof(tid_key), "%d", (int)pid);
-    strset_add(&seen_tids, tid_key);
+    PidList seen_tids = {0};
+    pidlist_add(&seen_tids, pid);
 
     PidList live_tids = {0};
     pidlist_add(&live_tids, pid);
@@ -2165,6 +2255,7 @@ static int run_trace_backend(int cmd_idx, char **argv) {
 
         if (WIFEXITED(status) || WIFSIGNALED(status)) {
             pidlist_remove(&live_tids, tid);
+            pidlist_remove(&seen_tids, tid);
             if (tid == pid) {
                 child_status = status;
                 main_exited = true;
@@ -2201,8 +2292,7 @@ static int run_trace_backend(int cmd_idx, char **argv) {
             }
             ptrace(PTRACE_CONT, tid, 0, 0);
         } else if (sig == SIGSTOP) {
-            snprintf(tid_key, sizeof(tid_key), "%d", (int)tid);
-            if (strset_add(&seen_tids, tid_key)) {
+            if (pidlist_add(&seen_tids, tid)) {
                 /* Initial kernel-generated SIGSTOP for a newly forked/cloned tracee */
                 ptrace(PTRACE_CONT, tid, 0, 0);
             } else {
@@ -2215,6 +2305,7 @@ static int run_trace_backend(int cmd_idx, char **argv) {
 
     if (sig_fd >= 0) close(sig_fd);
     free(live_tids.slots);
+    free(seen_tids.slots);
     if (!main_exited) {
         while (waitpid(pid, &child_status, 0) < 0 && errno == EINTR) {}
     }
@@ -2338,16 +2429,38 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "--ignore") == 0 && i + 1 < argc) {
             add_ignore(argv[++i]);
         } else if (strcmp(argv[i], "--drop-uid") == 0 && i + 1 < argc) {
-            G.drop_uid = (uid_t)strtoul(argv[++i], NULL, 10);
+            const char *val = argv[++i];
+            if (!val[0] || val[0] < '0' || val[0] > '9') { fprintf(stderr, "Invalid --drop-uid\n"); return 2; }
+            errno = 0;
+            char *end = NULL;
+            unsigned long u = strtoul(val, &end, 10);
+            if (errno != 0 || !end || *end != '\0' || u > (unsigned long)UINT32_MAX) {
+                fprintf(stderr, "Invalid --drop-uid\n");
+                return 2;
+            }
+            G.drop_uid = (uid_t)u;
             G.has_drop_id = true;
         } else if (strcmp(argv[i], "--drop-gid") == 0 && i + 1 < argc) {
-            G.drop_gid = (gid_t)strtoul(argv[++i], NULL, 10);
+            const char *val = argv[++i];
+            if (!val[0] || val[0] < '0' || val[0] > '9') { fprintf(stderr, "Invalid --drop-gid\n"); return 2; }
+            errno = 0;
+            char *end = NULL;
+            unsigned long g = strtoul(val, &end, 10);
+            if (errno != 0 || !end || *end != '\0' || g > (unsigned long)UINT32_MAX) {
+                fprintf(stderr, "Invalid --drop-gid\n");
+                return 2;
+            }
+            G.drop_gid = (gid_t)g;
             has_drop_gid = true;
         }
     }
     if (G.has_drop_id && !has_drop_gid) {
         struct passwd *pw = getpwuid(G.drop_uid);
-        if (pw) G.drop_gid = pw->pw_gid;
+        if (!pw) {
+            fprintf(stderr, "Cannot resolve gid for --drop-uid %u without --drop-gid\n", (unsigned)G.drop_uid);
+            return 2;
+        }
+        G.drop_gid = pw->pw_gid;
     }
 
     if (probe_only) return run_probe(backend_pref);
@@ -2508,6 +2621,15 @@ int main(int argc, char **argv) {
     size_t resp_sz = sizes.seccomp_notif_resp > sizeof(struct seccomp_notif_resp) ? sizes.seccomp_notif_resp : sizeof(struct seccomp_notif_resp);
     struct seccomp_notif *req = calloc(1, req_sz);
     struct seccomp_notif_resp *resp = calloc(1, resp_sz);
+    if (!req || !resp) {
+        free(req);
+        free(resp);
+        kill(pid, SIGKILL);
+        close(notif_fd);
+        if (sig_fd >= 0) close(sig_fd);
+        waitpid(pid, NULL, 0);
+        return 125;
+    }
 
     int child_status = 0;
     bool child_exited = false;
@@ -2552,7 +2674,10 @@ int main(int argc, char **argv) {
                 memset(resp, 0, resp_sz);
                 resp->id = req->id;
                 resp->flags = SECCOMP_USER_NOTIF_FLAG_CONTINUE;
-                ioctl(notif_fd, SECCOMP_IOCTL_NOTIF_SEND, resp);
+                while (ioctl(notif_fd, SECCOMP_IOCTL_NOTIF_SEND, resp) < 0) {
+                    if (errno == EINTR) continue;
+                    break;
+                }
                 if (child_exited && drain.sent_term && req->pid > 0) {
                     kill((pid_t)req->pid, drain.sent_kill ? SIGKILL : SIGTERM);
                 }

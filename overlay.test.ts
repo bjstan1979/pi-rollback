@@ -821,3 +821,38 @@ test("commitOverlayAsync commits bulk files non-blockingly and records createdDi
   assert.equal(res.createdDirs.includes(join(canonLower, "empty-only")), true);
   assert.equal(res.createdDirs.includes(join(canonLower, "empty-only", "sub")), true);
 });
+
+test("commitOverlay rollbackPartialOverlayCommit recovers file replaced by 0500 directory containing files", () => {
+  if (process.getuid?.() === 0) return;
+  const base = mkdtempSync(join(tmpdir(), "pi-rb-ovl-partial-"));
+  cleanup.push(base);
+  const lower = join(base, "lower");
+  const upper = join(base, "upper");
+  const blobs = join(base, "blobs");
+  mkdirSync(lower, { recursive: true });
+  mkdirSync(upper, { recursive: true });
+
+  const swapped = join(lower, "foo");
+  writeFileSync(swapped, "original-foo\n");
+
+  // Replace file `foo` with a 0500 directory containing `foo/inner.txt`, followed by an unwritable collision `zz/bad`
+  mkdirSync(join(upper, "foo"), { recursive: true });
+  writeFileSync(join(upper, "foo", "inner.txt"), "new-inner\n");
+  chmodSync(join(upper, "foo"), 0o500);
+
+  // Lower has a read-only directory `zz` containing a child file, while upper replaces `zz` with a regular file ->
+  // rmSync throws EACCES after `foo` has already been committed, triggering rollbackPartialOverlayCommit.
+  mkdirSync(join(lower, "zz"), { recursive: true });
+  writeFileSync(join(lower, "zz", "locked.txt"), "keep\n");
+  chmodSync(join(lower, "zz"), 0o555);
+  writeFileSync(join(upper, "zz"), "replace-dir\n");
+
+  try {
+    assert.throws(() => commitOverlay(lower, upper, [], blobs));
+    assert.equal(lstatSync(swapped).isFile(), true, "swapped directory must be cleaned up and original file restored");
+    assert.equal(readFileSync(swapped, "utf8"), "original-foo\n");
+  } finally {
+    try { chmodSync(join(upper, "foo"), 0o700); } catch {}
+    try { chmodSync(join(lower, "zz"), 0o700); } catch {}
+  }
+});

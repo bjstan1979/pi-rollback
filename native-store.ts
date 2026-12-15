@@ -1,9 +1,9 @@
 import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import * as net from "node:net";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { Worker } from "node:worker_threads";
 import { ensureSeccompHelperBinary } from "./seccomp.js";
 
@@ -52,6 +52,7 @@ export interface PreflightRestoreResponse {
 export interface WatchDrainResponse {
   ok: boolean;
   overflow: boolean;
+  unknown_session?: boolean;
   dirty: string[];
 }
 
@@ -65,7 +66,8 @@ export interface GcCompactResponse {
 
 const DEFAULT_IDLE_SEC = 180;
 const SYNC_SAB_BYTES = 8 * 1024 * 1024; // 8 MiB shared transfer buffer
-const SYNC_CTRL_INTS = 4; // [0]=seq, [1]=status(0=idle,1=req,2=done,3=err), [2]=reqLen, [3]=respLen
+const SYNC_CTRL_INTS = 5; // [0]=seq, [1]=status(0=idle,1=req,2=done,3=err), [2]=reqLen, [3]=respLen, [4]=reqId
+let nextSyncReqId = 1;
 
 let cachedBinary: string | undefined;
 
@@ -79,10 +81,77 @@ function getNativeBinary(): string {
   return cachedBinary;
 }
 
+function ensurePrivateDir(dirPath: string): boolean {
+  try {
+    const uid = process.getuid?.();
+    const pre = lstatSync(dirPath, { throwIfNoEntry: false });
+    if (pre) {
+      if (!pre.isDirectory() || pre.isSymbolicLink() || (uid !== undefined && pre.uid !== uid)) {
+        return false;
+      }
+      if ((pre.mode & 0o077) !== 0) chmodSync(dirPath, 0o700);
+      return true;
+    }
+    mkdirSync(dirPath, { recursive: true, mode: 0o700 });
+    const post = lstatSync(dirPath);
+    if (!post.isDirectory() || post.isSymbolicLink() || (uid !== undefined && post.uid !== uid)) {
+      return false;
+    }
+    if ((post.mode & 0o077) !== 0) chmodSync(dirPath, 0o700);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function assertSafeDaemonSocket(sockPath: string): void {
+  const uid = process.getuid?.();
+  const dir = dirname(sockPath);
+  const dst = lstatSync(dir);
+  if (!dst.isDirectory() || dst.isSymbolicLink() || (uid !== undefined && dst.uid !== uid) || (dst.mode & 0o077) !== 0) {
+    throw new Error(`Unsafe daemon socket directory: ${dir}`);
+  }
+  const st = lstatSync(sockPath);
+  if (!st.isSocket() || st.isSymbolicLink() || (uid !== undefined && st.uid !== uid)) {
+    throw new Error(`Unsafe daemon socket: ${sockPath}`);
+  }
+}
+
 export function daemonSocketPath(blobRoot: string): string {
-  const hash = createHash("sha256").update(resolve(blobRoot)).digest("hex").slice(0, 16);
+  const resolved = resolve(blobRoot);
+  const hash = createHash("sha256").update(resolved).digest("hex").slice(0, 16);
   const uid = process.getuid?.() ?? 0;
-  return join(tmpdir(), `pi-rb-d-${uid}-${hash}.sock`);
+
+  const xdg = process.env.XDG_RUNTIME_DIR?.trim();
+  if (xdg) {
+    const xdgSt = lstatSync(xdg, { throwIfNoEntry: false });
+    if (xdgSt && xdgSt.isDirectory() && !xdgSt.isSymbolicLink() && xdgSt.uid === uid) {
+      const candidate = join(xdg, "pi-rollback", `d-${hash}.sock`);
+      if (Buffer.byteLength(candidate) < 100 && ensurePrivateDir(dirname(candidate))) {
+        return candidate;
+      }
+    }
+  }
+
+  const localRun = join(resolved, "packs", "run", `d-${hash}.sock`);
+  if (Buffer.byteLength(localRun) < 100 && ensurePackDirReady(resolved) && ensurePrivateDir(dirname(localRun))) {
+    return localRun;
+  }
+
+  const fallbackDir = join(tmpdir(), `pi-rb-${uid}`);
+  if (!ensurePrivateDir(fallbackDir)) {
+    throw new Error(`Cannot create private daemon socket directory: ${fallbackDir}`);
+  }
+  return join(fallbackDir, `d-${hash}.sock`);
+}
+
+function ensurePackDirReady(resolvedRoot: string): boolean {
+  try {
+    mkdirSync(join(resolvedRoot, "packs"), { recursive: true, mode: 0o700 });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function ensurePackDir(blobRoot: string): string {
@@ -120,6 +189,7 @@ class UdsClient {
       await this.connecting;
       if (this.socket && !this.socket.destroyed) return this.socket;
     }
+    assertSafeDaemonSocket(this.sockPath);
     this.connecting = new Promise<void>((resolveConn, rejectConn) => {
       const sock = net.createConnection(this.sockPath);
       const onErr = (err: Error) => {
@@ -208,7 +278,8 @@ async function ensureDaemonAsync(blobRoot: string): Promise<UdsClient> {
   }
 
   // Try connecting to an already-running daemon first
-  if (existsSync(sockPath)) {
+  if (lstatSync(sockPath, { throwIfNoEntry: false })) {
+    assertSafeDaemonSocket(sockPath);
     const existing = new UdsClient(sockPath);
     try {
       const pong = await existing.send({ op: "ping" });
@@ -232,7 +303,8 @@ async function ensureDaemonAsync(blobRoot: string): Promise<UdsClient> {
 
   const deadline = Date.now() + 3000;
   while (Date.now() < deadline) {
-    if (existsSync(sockPath)) {
+    if (lstatSync(sockPath, { throwIfNoEntry: false })) {
+      assertSafeDaemonSocket(sockPath);
       const c = new UdsClient(sockPath);
       try {
         const pong = await c.send({ op: "ping" });
@@ -264,11 +336,26 @@ export async function nativeRpcAsync<T = any>(blobRoot: string, req: Record<stri
 
 const WORKER_SCRIPT = `
 const { workerData } = require("node:worker_threads");
+const fs = require("node:fs");
 const net = require("node:net");
+const path = require("node:path");
 const { ctrl, buf } = workerData;
 const ctrlArr = new Int32Array(ctrl);
 const dataBuf = Buffer.from(buf);
 const pool = new Map();
+
+function assertSafeSock(sockPath) {
+  const uid = process.getuid ? process.getuid() : undefined;
+  const dir = path.dirname(sockPath);
+  const dst = fs.lstatSync(dir);
+  if (!dst.isDirectory() || dst.isSymbolicLink() || (uid !== undefined && dst.uid !== uid) || (dst.mode & 0o077) !== 0) {
+    throw new Error("Unsafe daemon socket directory: " + dir);
+  }
+  const st = fs.lstatSync(sockPath);
+  if (!st.isSocket() || st.isSymbolicLink() || (uid !== undefined && st.uid !== uid)) {
+    throw new Error("Unsafe daemon socket: " + sockPath);
+  }
+}
 
 function sendOverSock(sockPath, payloadBuf) {
   return new Promise((resolve, reject) => {
@@ -307,6 +394,12 @@ function sendOverSock(sockPath, payloadBuf) {
       run(sock);
       return;
     }
+    try {
+      assertSafeSock(sockPath);
+    } catch (e) {
+      reject(e);
+      return;
+    }
     sock = net.createConnection(sockPath);
     sock.once("error", (e) => reject(e));
     sock.once("connect", () => {
@@ -326,20 +419,12 @@ let lastSeq = 0;
     const status = Atomics.load(ctrlArr, 1);
     if (status === -1) break;
     if (status !== 1) continue;
+    const reqId = Atomics.load(ctrlArr, 4);
     try {
       const reqLen = Atomics.load(ctrlArr, 2);
       const env = JSON.parse(dataBuf.subarray(0, reqLen).toString("utf8"));
-      if (env.op === "__close") {
-        const s = pool.get(env.sockPath);
-        if (s) { pool.delete(env.sockPath); try { s.destroy(); } catch {} }
-        const ok = Buffer.from('{"ok":true}', "utf8");
-        ok.copy(dataBuf, 0);
-        Atomics.store(ctrlArr, 3, ok.length);
-        Atomics.store(ctrlArr, 1, 2);
-        Atomics.notify(ctrlArr, 1);
-        continue;
-      }
       const respBuf = await sendOverSock(env.sockPath, Buffer.from(JSON.stringify(env.req), "utf8"));
+      if (Atomics.load(ctrlArr, 4) !== reqId) continue;
       if (respBuf.length > dataBuf.length) {
         const err = Buffer.from(JSON.stringify({ ok: false, error: "__OVERSIZE__" }), "utf8");
         err.copy(dataBuf, 0);
@@ -351,7 +436,12 @@ let lastSeq = 0;
         Atomics.store(ctrlArr, 1, 2);
       }
     } catch (e) {
-      const err = Buffer.from(JSON.stringify({ ok: false, error: String(e && e.message || e) }), "utf8");
+      if (Atomics.load(ctrlArr, 4) !== reqId) continue;
+      const err = Buffer.from(JSON.stringify({
+        ok: false,
+        code: e && e.code ? String(e.code) : undefined,
+        error: String(e && e.message || e),
+      }), "utf8");
       err.copy(dataBuf, 0);
       Atomics.store(ctrlArr, 3, err.length);
       Atomics.store(ctrlArr, 1, 3);
@@ -412,7 +502,10 @@ function packOpCliSync<T>(blobRoot: string, req: Record<string, unknown>): T {
 function ensureDaemonSync(blobRoot: string): string {
   const root = ensurePackDir(blobRoot);
   const sockPath = daemonSocketPath(root);
-  if (existsSync(sockPath)) return sockPath;
+  if (lstatSync(sockPath, { throwIfNoEntry: false })) {
+    assertSafeDaemonSocket(sockPath);
+    return sockPath;
+  }
   const bin = getNativeBinary();
   const child = spawn(
     bin,
@@ -425,43 +518,80 @@ function ensureDaemonSync(blobRoot: string): string {
   const sab = new Int32Array(new SharedArrayBuffer(4));
   const deadline = Date.now() + 2000;
   while (Date.now() < deadline) {
-    if (existsSync(sockPath)) return sockPath;
+    if (lstatSync(sockPath, { throwIfNoEntry: false })) {
+      assertSafeDaemonSocket(sockPath);
+      return sockPath;
+    }
     Atomics.wait(sab, 0, 0, 5);
   }
   return sockPath;
 }
 
+function resetSyncBridge(): void {
+  if (!syncBridge) return;
+  const w = syncBridge.worker;
+  syncBridge = undefined;
+  try {
+    w.terminate();
+  } catch {}
+}
+
 export function nativeRpcSync<T = any>(blobRoot: string, req: Record<string, unknown>): T {
   const root = ensurePackDir(blobRoot);
-  const bridge = getSyncBridge();
-  if (!bridge) return packOpCliSync<T>(root, req);
+  if (!getSyncBridge()) return packOpCliSync<T>(root, req);
 
-  const sockPath = ensureDaemonSync(root);
+  let sockPath = ensureDaemonSync(root);
   for (let attempt = 0; attempt < 2; attempt += 1) {
+    const bridge = getSyncBridge();
+    if (!bridge) return packOpCliSync<T>(root, req);
+
     const envelope = Buffer.from(JSON.stringify({ sockPath, req }), "utf8");
     if (envelope.length > bridge.dataBuf.length - 64) {
       return packOpCliSync<T>(root, req);
     }
+    if (nextSyncReqId <= 0 || nextSyncReqId > 0x7fff_ff00) nextSyncReqId = 1;
+    const reqId = nextSyncReqId++;
     envelope.copy(bridge.dataBuf, 0);
+    Atomics.store(bridge.ctrlArr, 4, reqId);
     Atomics.store(bridge.ctrlArr, 2, envelope.length);
     Atomics.store(bridge.ctrlArr, 1, 1);
     Atomics.add(bridge.ctrlArr, 0, 1);
     Atomics.notify(bridge.ctrlArr, 0);
-    Atomics.wait(bridge.ctrlArr, 1, 1, 15_000);
+    const waitRes = Atomics.wait(bridge.ctrlArr, 1, 1, 15_000);
+    if (waitRes === "timed-out") {
+      // Daemon is still alive/busy; terminate the waiting worker so the SAB is not overwritten and fall back to CLI.
+      resetSyncBridge();
+      return packOpCliSync<T>(root, req);
+    }
     const status = Atomics.load(bridge.ctrlArr, 1);
     const rlen = Atomics.load(bridge.ctrlArr, 3);
+    const gotReqId = Atomics.load(bridge.ctrlArr, 4);
     Atomics.store(bridge.ctrlArr, 1, 0);
+    if (gotReqId !== reqId) {
+      resetSyncBridge();
+      return packOpCliSync<T>(root, req);
+    }
+    const payloadStr = bridge.dataBuf.subarray(0, rlen).toString("utf8");
     if (status === 2) {
-      const parsed = JSON.parse(bridge.dataBuf.subarray(0, rlen).toString("utf8"));
+      const parsed = JSON.parse(payloadStr);
       if (parsed?.error === "__OVERSIZE__") return packOpCliSync<T>(root, req);
       return parsed as T;
     }
-    // Stale socket or daemon exited: remove stale sock file and respawn once
-    if (attempt === 0) {
-      try { rmSync(sockPath, { force: true }); } catch {}
-      ensureDaemonSync(root);
+    let errCode: string | undefined;
+    try {
+      errCode = (JSON.parse(payloadStr) as { code?: string })?.code;
+    } catch {}
+    const isDeadSocket = errCode === "ECONNREFUSED" || errCode === "ENOENT" || errCode === "ENOTSOCK";
+    if (attempt === 0 && isDeadSocket) {
+      if (lstatSync(sockPath, { throwIfNoEntry: false })) {
+        assertSafeDaemonSocket(sockPath);
+        try { rmSync(sockPath, { force: true }); } catch {}
+      }
+      if (req.op === "shutdown") return { ok: true } as T;
+      sockPath = ensureDaemonSync(root);
       continue;
     }
+    if (!isDeadSocket) break;
   }
   return packOpCliSync<T>(root, req);
 }
@@ -582,8 +712,9 @@ export function shutdownDaemonSync(blobRoot: string): void {
     clients.delete(root);
   }
   const sockPath = daemonSocketPath(root);
-  if (existsSync(sockPath)) {
+  if (lstatSync(sockPath, { throwIfNoEntry: false })) {
     try {
+      assertSafeDaemonSocket(sockPath);
       nativeRpcSync(root, { op: "shutdown" });
     } catch {}
   }
@@ -591,7 +722,7 @@ export function shutdownDaemonSync(blobRoot: string): void {
 }
 
 export function shutdownAllDaemonsSync(): void {
-  for (const root of [...clients.keys(), ...spawnedDaemons.keys()]) {
+  for (const root of new Set([...clients.keys(), ...spawnedDaemons.keys()])) {
     shutdownDaemonSync(root);
   }
 }

@@ -1,5 +1,6 @@
 import { afterEach, test } from "node:test";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
@@ -537,4 +538,46 @@ test("seccomp-cow invalidates seen_abs_raw on rename/link and handles >=64KiB ha
   assert.equal(readFileSync(target2, "utf8"), "orig-target2\n");
   assert.equal(lstatSync(evilLink).isSymbolicLink(), true);
   assert.equal(Buffer.compare(readFileSync(bigFile), bigBefore), 0);
+});
+
+test("execWithSeccompCow intercepts fallocate, aborts cleanly, and validates --drop-uid", async () => {
+  if (process.platform !== "linux") return;
+  const probe = probeSeccompSupport();
+  if (!probe.supported) return;
+
+  const base = mkdtempSync(join(tmpdir(), "pi-rb-sec-reg-"));
+  const blobs = mkdtempSync(join(tmpdir(), "pi-rb-sec-reg-blobs-"));
+  cleanup.push(base, blobs);
+
+  // 1. --drop-uid rejects non-numeric strings instead of parsing as UID 0
+  const dropCheck = spawnSync(probe.binaryPath!, ["--drop-uid", "notanumber", "--probe"], { encoding: "utf8" });
+  assert.notEqual(dropCheck.status, 0);
+
+  // 2. fallocate extends file from 5 bytes to 1024 bytes -> pre-image captured and rolled back cleanly
+  const allocFile = join(base, "alloc.bin");
+  writeFileSync(allocFile, "hello");
+  const allocRes = await execWithSeccompCow(
+    `python3 -c 'import os; fd=os.open(${JSON.stringify(allocFile)}, os.O_RDWR); os.posix_fallocate(fd, 0, 1024); os.close(fd)'`,
+    base,
+    { onData: () => {}, blobRoot: blobs },
+  );
+  assert.equal(allocRes.exitCode, 0);
+  assert.equal(lstatSync(allocFile).size, 1024);
+  const allocChange = allocRes.changes.find((c) => c.path === realpathSync(allocFile));
+  assert.ok(allocChange, "fallocate must trigger pre-write snapshot");
+  restoreFileState(allocChange.path, allocChange.before, blobs);
+  assert.equal(readFileSync(allocFile, "utf8"), "hello");
+
+  // 3. AbortController terminates running command group and reverts changes
+  const ac = new AbortController();
+  const abortFile = join(base, "abort.txt");
+  writeFileSync(abortFile, "before-abort\n");
+  setTimeout(() => ac.abort(), 120);
+  const abortedRes = await execWithSeccompCow(
+    `echo modified > ${JSON.stringify(abortFile)}; sleep 5`,
+    base,
+    { onData: () => {}, blobRoot: blobs, signal: ac.signal },
+  );
+  assert.equal(abortedRes.aborted, true);
+  assert.equal(readFileSync(abortFile, "utf8"), "before-abort\n");
 });

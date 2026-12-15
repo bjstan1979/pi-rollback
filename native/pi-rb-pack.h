@@ -152,6 +152,7 @@ typedef struct {
     uint64_t index_synced_bytes;
 
     uint32_t active_pack_id;
+    uint32_t active_pack_fd_id;
     int active_pack_fd;
     uint64_t active_pack_size;
 
@@ -224,19 +225,25 @@ static const PiPackIndexRec *pi_pack_map_get(const PiPackMap *m, const uint8_t d
     return NULL;
 }
 
-static bool pi_pack_map_put(PiPackMap *m, const PiPackIndexRec *rec) {
+typedef enum {
+    PI_MAP_EXISTS = 0,
+    PI_MAP_INSERTED = 1,
+    PI_MAP_OOM = -1
+} PiMapPutRes;
+
+static PiMapPutRes pi_pack_map_put(PiPackMap *m, const PiPackIndexRec *rec) {
     if ((m->len + 1) * 10 >= m->cap * 7) {
-        if (!pi_pack_map_grow(m)) return false;
+        if (!pi_pack_map_grow(m)) return PI_MAP_OOM;
     }
     size_t idx = (size_t)(pi_pack_hash_digest(rec->digest) & (m->cap - 1));
     while (m->occupied[idx]) {
-        if (memcmp(m->slots[idx].digest, rec->digest, 32) == 0) return false;
+        if (memcmp(m->slots[idx].digest, rec->digest, 32) == 0) return PI_MAP_EXISTS;
         idx = (idx + 1) & (m->cap - 1);
     }
     m->slots[idx] = *rec;
     m->occupied[idx] = 1;
     m->len += 1;
-    return true;
+    return PI_MAP_INSERTED;
 }
 
 /* -------------------- Low-Level File Helpers -------------------- */
@@ -319,6 +326,29 @@ static void pi_pack_segment_path(const PiPackStore *s, uint32_t pack_id, char *o
     }
 }
 
+static bool pi_pack_parse_segment_name(const char *name, uint32_t *out_pid) {
+    if (strncmp(name, "pack-", 5) != 0) return false;
+    const char *p = name + 5;
+    if (*p < '0' || *p > '9') return false;
+    uint64_t val = 0;
+    while (*p >= '0' && *p <= '9') {
+        val = val * 10 + (uint64_t)(*p - '0');
+        if (val > 10000000ULL) return false;
+        p++;
+    }
+    if (strcmp(p, ".dat") != 0 || val == 0) return false;
+    *out_pid = (uint32_t)val;
+    return true;
+}
+
+static void pi_pack_fsync_dir(const char *dir) {
+    int dfd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dfd >= 0) {
+        if (fsync(dfd) != 0) {}
+        close(dfd);
+    }
+}
+
 /* Caller must hold rwlock wrlock (or single-thread init). */
 static bool pi_pack_sync_index_locked(PiPackStore *s) {
     struct stat st;
@@ -329,6 +359,12 @@ static bool pi_pack_sync_index_locked(PiPackStore *s) {
         pi_pack_chown_fd(s, fd);
         if (s->index_fd >= 0) close(s->index_fd);
         s->index_fd = fd;
+        if (s->active_pack_fd >= 0) {
+            close(s->active_pack_fd);
+            s->active_pack_fd = -1;
+            s->active_pack_fd_id = 0;
+        }
+        s->active_pack_id = 1;
         if (fstat(fd, &st) != 0) return false;
         s->index_ino = st.st_ino;
         s->index_synced_bytes = 0;
@@ -339,11 +375,20 @@ static bool pi_pack_sync_index_locked(PiPackStore *s) {
     if (s->index_fd < 0 || st.st_ino != s->index_ino || (uint64_t)st.st_size < s->index_synced_bytes) {
         int fd = open(s->index_path, O_RDWR | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
         if (fd < 0) return false;
+        struct stat fd_st;
+        if (fstat(fd, &fd_st) != 0) { close(fd); return false; }
         if (s->index_fd >= 0) close(s->index_fd);
         s->index_fd = fd;
-        s->index_ino = st.st_ino;
+        s->index_ino = fd_st.st_ino;
         s->index_synced_bytes = 0;
+        s->active_pack_id = 1;
+        if (s->active_pack_fd >= 0) {
+            close(s->active_pack_fd);
+            s->active_pack_fd = -1;
+            s->active_pack_fd_id = 0;
+        }
         pi_pack_map_clear(&s->map);
+        st = fd_st;
     }
 
     uint64_t avail = (uint64_t)st.st_size;
@@ -365,7 +410,10 @@ static bool pi_pack_sync_index_locked(PiPackStore *s) {
         }
         size_t nrec = want / PI_PACK_INDEX_REC_SIZE;
         for (size_t i = 0; i < nrec; ++i) {
-            pi_pack_map_put(&s->map, &buf[i]);
+            if (pi_pack_map_put(&s->map, &buf[i]) == PI_MAP_OOM) {
+                free(buf);
+                return false;
+            }
             if (buf[i].pack_id > s->active_pack_id) {
                 s->active_pack_id = buf[i].pack_id;
             }
@@ -375,6 +423,11 @@ static bool pi_pack_sync_index_locked(PiPackStore *s) {
     }
     free(buf);
     s->index_synced_bytes = aligned_avail;
+    if (s->active_pack_fd >= 0 && s->active_pack_fd_id != s->active_pack_id) {
+        close(s->active_pack_fd);
+        s->active_pack_fd = -1;
+        s->active_pack_fd_id = 0;
+    }
     return true;
 }
 
@@ -411,16 +464,43 @@ static bool pi_pack_store_init(PiPackStore *s, const char *blob_root, bool has_d
     s->index_fd = -1;
     s->active_pack_fd = -1;
     s->active_pack_id = 1;
+    s->active_pack_fd_id = 0;
 
     if (pthread_rwlock_init(&s->rwlock, NULL) != 0) return false;
-    if (!pi_pack_map_init(&s->map, 4096)) return false;
-    if (pi_pack_mkdir_p(s, s->packs_dir, 0700) != 0) return false;
+    if (!pi_pack_map_init(&s->map, 4096)) {
+        pthread_rwlock_destroy(&s->rwlock);
+        return false;
+    }
+    if (pi_pack_mkdir_p(s, s->packs_dir, 0700) != 0) {
+        pi_pack_map_free(&s->map);
+        pthread_rwlock_destroy(&s->rwlock);
+        return false;
+    }
 
-    if (!pi_pack_lock_file(s)) return false;
+    if (!pi_pack_lock_file(s)) {
+        pi_pack_map_free(&s->map);
+        pthread_rwlock_destroy(&s->rwlock);
+        return false;
+    }
+    struct stat ist;
+    if (stat(s->index_path, &ist) == 0 && S_ISREG(ist.st_mode) && ist.st_size > 0) {
+        uint64_t rem_bytes = (uint64_t)ist.st_size % PI_PACK_INDEX_REC_SIZE;
+        if (rem_bytes != 0) {
+            uint64_t aligned_sz = (uint64_t)ist.st_size - rem_bytes;
+            if (truncate(s->index_path, (off_t)aligned_sz) != 0) {}
+        }
+    }
     bool ok = pi_pack_sync_index_locked(s);
     pi_pack_unlock_file(s);
-    s->initialized = ok;
-    return ok;
+    if (!ok) {
+        if (s->index_fd >= 0) { close(s->index_fd); s->index_fd = -1; }
+        if (s->lock_fd >= 0) { close(s->lock_fd); s->lock_fd = -1; }
+        pi_pack_map_free(&s->map);
+        pthread_rwlock_destroy(&s->rwlock);
+        return false;
+    }
+    s->initialized = true;
+    return true;
 }
 
 static void pi_pack_store_close(PiPackStore *s) {
@@ -438,6 +518,11 @@ static void pi_pack_store_close(PiPackStore *s) {
 static bool pi_pack_ensure_active_segment_locked(PiPackStore *s, uint64_t next_frame_bytes) {
     if (s->active_pack_id == 0) s->active_pack_id = 1;
     char seg_path[PATH_MAX];
+    if (s->active_pack_fd >= 0 && s->active_pack_fd_id != s->active_pack_id) {
+        close(s->active_pack_fd);
+        s->active_pack_fd = -1;
+        s->active_pack_fd_id = 0;
+    }
     if (s->active_pack_fd >= 0) {
         struct stat st;
         if (fstat(s->active_pack_fd, &st) == 0) {
@@ -445,6 +530,7 @@ static bool pi_pack_ensure_active_segment_locked(PiPackStore *s, uint64_t next_f
             if (s->active_pack_size > 0 && s->active_pack_size + next_frame_bytes > PI_PACK_SEGMENT_MAX) {
                 close(s->active_pack_fd);
                 s->active_pack_fd = -1;
+                s->active_pack_fd_id = 0;
                 s->active_pack_id += 1;
             }
         }
@@ -462,6 +548,7 @@ static bool pi_pack_ensure_active_segment_locked(PiPackStore *s, uint64_t next_f
             continue;
         }
         s->active_pack_fd = fd;
+        s->active_pack_fd_id = s->active_pack_id;
         s->active_pack_size = (uint64_t)st.st_size;
     }
     return true;
@@ -513,9 +600,12 @@ static bool pi_pack_commit_prepared_locked(
     rec.raw_len = raw_len;
     rec.stored_len = stored_len;
 
-    if (!pi_pack_write_all(s->index_fd, &rec, PI_PACK_INDEX_REC_SIZE)) return false;
+    if (!pi_pack_write_all(s->index_fd, &rec, PI_PACK_INDEX_REC_SIZE)) {
+        if (ftruncate(s->index_fd, (off_t)s->index_synced_bytes) != 0) {}
+        return false;
+    }
     s->index_synced_bytes += PI_PACK_INDEX_REC_SIZE;
-    pi_pack_map_put(&s->map, &rec);
+    if (pi_pack_map_put(&s->map, &rec) == PI_MAP_OOM) return false;
     return true;
 }
 
@@ -864,13 +954,34 @@ static bool pi_pack_lookup(PiPackStore *s, const uint8_t digest[32], PiPackIndex
     return r != NULL;
 }
 
-static bool pi_pack_read_raw_object(PiPackStore *s, const PiPackIndexRec *rec, uint8_t **out_data, size_t *out_len) {
+static bool pi_pack_read_raw_object_ex(
+    PiPackStore *s,
+    const PiPackIndexRec *rec,
+    uint8_t **out_data,
+    size_t *out_len,
+    bool *out_enoent
+) {
+    if (out_enoent) *out_enoent = false;
+    if (rec->stored_len > PI_PACK_SEGMENT_MAX || rec->raw_len > PI_PACK_SEGMENT_MAX) {
+        return false;
+    }
     char seg_path[PATH_MAX];
     pi_pack_segment_path(s, rec->pack_id, seg_path, sizeof(seg_path));
     int fd = open(seg_path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return false;
+    if (fd < 0) {
+        if (out_enoent && errno == ENOENT) *out_enoent = true;
+        return false;
+    }
 
     uint64_t total_frame = PI_PACK_FRAME_HDR_SIZE + rec->stored_len + PI_PACK_FRAME_FTR_SIZE;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size < 0 ||
+        rec->offset > (uint64_t)st.st_size ||
+        total_frame > (uint64_t)st.st_size - rec->offset) {
+        close(fd);
+        return false;
+    }
+
     uint8_t *frame = malloc((size_t)total_frame);
     if (!frame) { close(fd); return false; }
     bool r_ok = pi_pack_pread_all(fd, frame, (size_t)total_frame, rec->offset);
@@ -882,6 +993,14 @@ static bool pi_pack_read_raw_object(PiPackStore *s, const PiPackIndexRec *rec, u
         return false;
     }
     if (memcmp(frame + 8, rec->digest, 32) != 0) {
+        free(frame);
+        return false;
+    }
+    uint64_t hdr_raw_len = 0;
+    uint64_t hdr_stored_len = 0;
+    memcpy(&hdr_raw_len, frame + 40, 8);
+    memcpy(&hdr_stored_len, frame + 48, 8);
+    if (hdr_raw_len != rec->raw_len || hdr_stored_len != rec->stored_len) {
         free(frame);
         return false;
     }
@@ -923,13 +1042,37 @@ static bool pi_pack_read_raw_object(PiPackStore *s, const PiPackIndexRec *rec, u
     return true;
 }
 
+static bool pi_pack_read_raw_object(PiPackStore *s, const PiPackIndexRec *rec, uint8_t **out_data, size_t *out_len) {
+    return pi_pack_read_raw_object_ex(s, rec, out_data, out_len, NULL);
+}
+
+static bool pi_pack_read_digest_raw(
+    PiPackStore *s,
+    const uint8_t digest[32],
+    PiPackIndexRec *out_rec,
+    uint8_t **out_data,
+    size_t *out_len
+) {
+    if (!pi_pack_lookup(s, digest, out_rec)) return false;
+    bool missing = false;
+    if (pi_pack_read_raw_object_ex(s, out_rec, out_data, out_len, &missing)) return true;
+    if (!missing) return false;
+
+    /* Segment may have been compacted & unlinked by another process; resync index once and retry. */
+    pthread_rwlock_wrlock(&s->rwlock);
+    bool synced = pi_pack_sync_index_locked(s);
+    const PiPackIndexRec *r = synced ? pi_pack_map_get(&s->map, digest) : NULL;
+    if (r) *out_rec = *r;
+    pthread_rwlock_unlock(&s->rwlock);
+    if (!r) return false;
+    return pi_pack_read_raw_object_ex(s, out_rec, out_data, out_len, NULL);
+}
+
 static bool pi_pack_verify_digest(PiPackStore *s, const uint8_t digest[32], uint64_t *out_total_bytes) {
     PiPackIndexRec rec;
-    if (!pi_pack_lookup(s, digest, &rec)) return false;
-
     uint8_t *data = NULL;
     size_t dlen = 0;
-    if (!pi_pack_read_raw_object(s, &rec, &data, &dlen)) return false;
+    if (!pi_pack_read_digest_raw(s, digest, &rec, &data, &dlen)) return false;
 
     if (rec.kind == PI_PACK_KIND_WHOLE) {
         if (out_total_bytes) *out_total_bytes = dlen;
@@ -945,7 +1088,7 @@ static bool pi_pack_verify_digest(PiPackStore *s, const uint8_t digest[32], uint
     uint32_t count = 0;
     memcpy(&total_sz, data + 4, 8);
     memcpy(&count, data + 12, 4);
-    if (dlen != PI_MANIFEST_HDR_SIZE + (size_t)count * PI_MANIFEST_ENT_SIZE) {
+    if ((uint64_t)dlen != PI_MANIFEST_HDR_SIZE + (uint64_t)count * PI_MANIFEST_ENT_SIZE) {
         free(data);
         return false;
     }
@@ -957,13 +1100,10 @@ static bool pi_pack_verify_digest(PiPackStore *s, const uint8_t digest[32], uint
         uint32_t clen = 0;
         memcpy(&clen, ent + 32, 4);
         PiPackIndexRec crec;
-        if (!pi_pack_lookup(s, ent, &crec) || crec.kind != PI_PACK_KIND_CHUNK || crec.raw_len != clen) {
-            ok = false;
-            break;
-        }
         uint8_t *cdata = NULL;
         size_t cdlen = 0;
-        if (!pi_pack_read_raw_object(s, &crec, &cdata, &cdlen) || cdlen != clen) {
+        if (!pi_pack_read_digest_raw(s, ent, &crec, &cdata, &cdlen) ||
+            crec.kind != PI_PACK_KIND_CHUNK || crec.raw_len != clen || cdlen != clen) {
             free(cdata);
             ok = false;
             break;
@@ -979,11 +1119,9 @@ static bool pi_pack_verify_digest(PiPackStore *s, const uint8_t digest[32], uint
 
 static bool pi_pack_write_digest_to_fd(PiPackStore *s, const uint8_t digest[32], int out_fd, uint64_t *out_written) {
     PiPackIndexRec rec;
-    if (!pi_pack_lookup(s, digest, &rec)) return false;
-
     uint8_t *data = NULL;
     size_t dlen = 0;
-    if (!pi_pack_read_raw_object(s, &rec, &data, &dlen)) return false;
+    if (!pi_pack_read_digest_raw(s, digest, &rec, &data, &dlen)) return false;
 
     if (rec.kind == PI_PACK_KIND_WHOLE) {
         bool ok = dlen == 0 || pi_pack_write_all(out_fd, data, dlen);
@@ -1000,7 +1138,7 @@ static bool pi_pack_write_digest_to_fd(PiPackStore *s, const uint8_t digest[32],
     uint32_t count = 0;
     memcpy(&total_sz, data + 4, 8);
     memcpy(&count, data + 12, 4);
-    if (dlen != PI_MANIFEST_HDR_SIZE + (size_t)count * PI_MANIFEST_ENT_SIZE) {
+    if ((uint64_t)dlen != PI_MANIFEST_HDR_SIZE + (uint64_t)count * PI_MANIFEST_ENT_SIZE) {
         free(data);
         return false;
     }
@@ -1011,13 +1149,10 @@ static bool pi_pack_write_digest_to_fd(PiPackStore *s, const uint8_t digest[32],
         uint32_t clen = 0;
         memcpy(&clen, ent + 32, 4);
         PiPackIndexRec crec;
-        if (!pi_pack_lookup(s, ent, &crec) || crec.kind != PI_PACK_KIND_CHUNK || crec.raw_len != clen) {
-            free(data);
-            return false;
-        }
         uint8_t *cdata = NULL;
         size_t cdlen = 0;
-        if (!pi_pack_read_raw_object(s, &crec, &cdata, &cdlen) || cdlen != clen) {
+        if (!pi_pack_read_digest_raw(s, ent, &crec, &cdata, &cdlen) ||
+            crec.kind != PI_PACK_KIND_CHUNK || crec.raw_len != clen || cdlen != clen) {
             free(cdata);
             free(data);
             return false;
@@ -1038,11 +1173,9 @@ static bool pi_pack_write_digest_to_fd(PiPackStore *s, const uint8_t digest[32],
 
 static bool pi_pack_read_whole_bytes(PiPackStore *s, const uint8_t digest[32], uint8_t **out_data, size_t *out_len) {
     PiPackIndexRec rec;
-    if (!pi_pack_lookup(s, digest, &rec)) return false;
-
     uint8_t *data = NULL;
     size_t dlen = 0;
-    if (!pi_pack_read_raw_object(s, &rec, &data, &dlen)) return false;
+    if (!pi_pack_read_digest_raw(s, digest, &rec, &data, &dlen)) return false;
     if (rec.kind == PI_PACK_KIND_WHOLE) {
         *out_data = data;
         *out_len = dlen;
@@ -1056,7 +1189,7 @@ static bool pi_pack_read_whole_bytes(PiPackStore *s, const uint8_t digest[32], u
     uint32_t count = 0;
     memcpy(&total_sz, data + 4, 8);
     memcpy(&count, data + 12, 4);
-    if (dlen != PI_MANIFEST_HDR_SIZE + (size_t)count * PI_MANIFEST_ENT_SIZE || total_sz > 256ULL * 1024ULL * 1024ULL) {
+    if ((uint64_t)dlen != PI_MANIFEST_HDR_SIZE + (uint64_t)count * PI_MANIFEST_ENT_SIZE || total_sz > 256ULL * 1024ULL * 1024ULL) {
         free(data);
         return false;
     }
@@ -1068,12 +1201,10 @@ static bool pi_pack_read_whole_bytes(PiPackStore *s, const uint8_t digest[32], u
         uint32_t clen = 0;
         memcpy(&clen, ent + 32, 4);
         PiPackIndexRec crec;
-        if (!pi_pack_lookup(s, ent, &crec) || crec.kind != PI_PACK_KIND_CHUNK || crec.raw_len != clen || pos + clen > total_sz) {
-            free(assembled); free(data); return false;
-        }
         uint8_t *cdata = NULL;
         size_t cdlen = 0;
-        if (!pi_pack_read_raw_object(s, &crec, &cdata, &cdlen) || cdlen != clen) {
+        if (!pi_pack_read_digest_raw(s, ent, &crec, &cdata, &cdlen) ||
+            crec.kind != PI_PACK_KIND_CHUNK || crec.raw_len != clen || cdlen != clen || pos + clen > total_sz) {
             free(cdata); free(assembled); free(data); return false;
         }
         if (cdlen > 0) memcpy(assembled + pos, cdata, cdlen);
@@ -1124,6 +1255,7 @@ static bool pi_pack_gc_compact(
     if (s->active_pack_fd >= 0) {
         close(s->active_pack_fd);
         s->active_pack_fd = -1;
+        s->active_pack_fd_id = 0;
     }
 
     /* Build live set and expand chunk manifests */
@@ -1134,11 +1266,15 @@ static bool pi_pack_gc_compact(
         return false;
     }
 
-    for (size_t i = 0; i < live_count; ++i) {
+    bool live_ok = true;
+    for (size_t i = 0; live_ok && i < live_count; ++i) {
         const uint8_t *d = live_digests + i * 32;
         const PiPackIndexRec *r = pi_pack_map_get(&s->map, d);
         if (!r) continue;
-        pi_pack_map_put(&live_map, r);
+        if (pi_pack_map_put(&live_map, r) == PI_MAP_OOM) {
+            live_ok = false;
+            break;
+        }
         if (r->kind == PI_PACK_KIND_MANIFEST) {
             uint8_t *mdata = NULL;
             size_t mlen = 0;
@@ -1146,17 +1282,26 @@ static bool pi_pack_gc_compact(
                 if (mlen >= PI_MANIFEST_HDR_SIZE && memcmp(mdata, "PRCM", 4) == 0) {
                     uint32_t cnt = 0;
                     memcpy(&cnt, mdata + 12, 4);
-                    if (mlen == PI_MANIFEST_HDR_SIZE + (size_t)cnt * PI_MANIFEST_ENT_SIZE) {
+                    if ((uint64_t)mlen == PI_MANIFEST_HDR_SIZE + (uint64_t)cnt * PI_MANIFEST_ENT_SIZE) {
                         for (uint32_t j = 0; j < cnt; ++j) {
                             const uint8_t *ent = mdata + PI_MANIFEST_HDR_SIZE + (size_t)j * PI_MANIFEST_ENT_SIZE;
                             const PiPackIndexRec *cr = pi_pack_map_get(&s->map, ent);
-                            if (cr) pi_pack_map_put(&live_map, cr);
+                            if (cr && pi_pack_map_put(&live_map, cr) == PI_MAP_OOM) {
+                                live_ok = false;
+                                break;
+                            }
                         }
                     }
                 }
                 free(mdata);
             }
         }
+    }
+    if (!live_ok) {
+        pi_pack_map_free(&live_map);
+        pi_pack_unlock_file(s);
+        pthread_rwlock_unlock(&s->rwlock);
+        return false;
     }
 
     /* Scan pack files on disk */
@@ -1165,12 +1310,18 @@ static bool pi_pack_gc_compact(
     if (dp) {
         struct dirent *de;
         while ((de = readdir(dp)) != NULL) {
-            unsigned int pid = 0;
-            if (sscanf(de->d_name, "pack-%u.dat", &pid) == 1 && pid > max_pid) {
+            uint32_t pid = 0;
+            if (pi_pack_parse_segment_name(de->d_name, &pid) && pid > max_pid) {
                 max_pid = pid;
             }
         }
         closedir(dp);
+    }
+    if (max_pid > 10000000U) {
+        pi_pack_map_free(&live_map);
+        pi_pack_unlock_file(s);
+        pthread_rwlock_unlock(&s->rwlock);
+        return false;
     }
 
     PiPackStat *pstats = calloc((size_t)max_pid + 2, sizeof(PiPackStat));
@@ -1196,7 +1347,9 @@ static bool pi_pack_gc_compact(
         if (!live_map.occupied[i]) continue;
         const PiPackIndexRec *r = &live_map.slots[i];
         if (r->pack_id <= max_pid) {
-            pstats[r->pack_id].live_bytes += PI_PACK_FRAME_HDR_SIZE + r->stored_len + PI_PACK_FRAME_FTR_SIZE;
+            if (r->stored_len <= PI_PACK_SEGMENT_MAX) {
+                pstats[r->pack_id].live_bytes += PI_PACK_FRAME_HDR_SIZE + r->stored_len + PI_PACK_FRAME_FTR_SIZE;
+            }
         }
     }
 
@@ -1244,6 +1397,7 @@ static bool pi_pack_gc_compact(
     uint32_t out_pid = max_pid + 1;
     int out_fd = -1;
     uint64_t out_sz = 0;
+    uint64_t total_out_bytes = 0;
     char tmp_idx[PATH_MAX];
     char tmp_name[64];
     snprintf(tmp_name, sizeof(tmp_name), "index.log.tmp.%d", (int)getpid());
@@ -1264,20 +1418,30 @@ static bool pi_pack_gc_compact(
     }
     pi_pack_chown_fd(s, tmp_idx_fd);
 
-    bool ok = true;
     PiPackMap new_map;
-    if (!pi_pack_map_init(&new_map, (live_map.len * 2) + 1024)) ok = false;
+    memset(&new_map, 0, sizeof(new_map));
+    bool new_map_ok = pi_pack_map_init(&new_map, (live_map.len * 2) + 1024);
+    bool ok = new_map_ok;
 
     for (size_t i = 0; ok && i < live_map.cap; ++i) {
         if (!live_map.occupied[i]) continue;
         PiPackIndexRec rec = live_map.slots[i];
         if (rec.pack_id <= max_pid && compact_pack[rec.pack_id]) {
+            if (rec.stored_len > PI_PACK_SEGMENT_MAX) { ok = false; break; }
             /* Copy raw frame bytes directly without recompressing */
             char src_path[PATH_MAX];
             pi_pack_segment_path(s, rec.pack_id, src_path, sizeof(src_path));
             int sfd = open(src_path, O_RDONLY | O_CLOEXEC);
             if (sfd < 0) { ok = false; break; }
             uint64_t fbytes = PI_PACK_FRAME_HDR_SIZE + rec.stored_len + PI_PACK_FRAME_FTR_SIZE;
+            struct stat sst;
+            if (fstat(sfd, &sst) != 0 || sst.st_size < 0 ||
+                rec.offset > (uint64_t)sst.st_size ||
+                fbytes > (uint64_t)sst.st_size - rec.offset) {
+                close(sfd);
+                ok = false;
+                break;
+            }
             uint8_t *fbuf = malloc((size_t)fbytes);
             if (!fbuf || !pi_pack_pread_all(sfd, fbuf, (size_t)fbytes, rec.offset)) {
                 free(fbuf); close(sfd); ok = false; break;
@@ -1285,6 +1449,7 @@ static bool pi_pack_gc_compact(
             close(sfd);
 
             if (out_fd >= 0 && out_sz > 0 && out_sz + fbytes > PI_PACK_SEGMENT_MAX) {
+                if (fsync(out_fd) != 0) {}
                 close(out_fd);
                 out_fd = -1;
                 out_pid += 1;
@@ -1304,27 +1469,35 @@ static bool pi_pack_gc_compact(
             rec.pack_id = out_pid;
             rec.offset = out_sz;
             out_sz += fbytes;
+            total_out_bytes += fbytes;
         }
         if (!pi_pack_write_all(tmp_idx_fd, &rec, PI_PACK_INDEX_REC_SIZE)) {
             ok = false;
             break;
         }
-        pi_pack_map_put(&new_map, &rec);
+        if (pi_pack_map_put(&new_map, &rec) == PI_MAP_OOM) {
+            ok = false;
+            break;
+        }
     }
 
-    if (out_fd >= 0) { fsync(out_fd); close(out_fd); }
-    if (ok) { fsync(tmp_idx_fd); }
+    if (out_fd >= 0) {
+        if (ok) { if (fsync(out_fd) != 0) {} }
+        close(out_fd);
+    }
+    if (ok) { if (fsync(tmp_idx_fd) != 0) {} }
     close(tmp_idx_fd);
 
     if (!ok || rename(tmp_idx, s->index_path) != 0) {
         unlink(tmp_idx);
-        if (ok) pi_pack_map_free(&new_map);
+        if (new_map_ok) pi_pack_map_free(&new_map);
         free(drop_pack); free(compact_pack); free(pstats);
         pi_pack_map_free(&live_map);
         pi_pack_unlock_file(s);
         pthread_rwlock_unlock(&s->rwlock);
         return false;
     }
+    pi_pack_fsync_dir(s->packs_dir);
 
     /* Switch active in-memory index and remove dead/compacted packs */
     if (s->index_fd >= 0) { close(s->index_fd); s->index_fd = -1; }
@@ -1342,8 +1515,8 @@ static bool pi_pack_gc_compact(
             if (unlink(sp) == 0) reclaimed += pstats[pid].total_bytes;
         }
     }
-    if (out_sz > 0 && reclaimed > out_sz) reclaimed -= out_sz;
-    else if (out_sz >= reclaimed) reclaimed = 0;
+    if (reclaimed > total_out_bytes) reclaimed -= total_out_bytes;
+    else reclaimed = 0;
     *out_removed_bytes = reclaimed;
 
     uint64_t rem = 0;
@@ -1351,8 +1524,8 @@ static bool pi_pack_gc_compact(
     if (dp2) {
         struct dirent *de;
         while ((de = readdir(dp2)) != NULL) {
-            unsigned int pid = 0;
-            if (sscanf(de->d_name, "pack-%u.dat", &pid) == 1) {
+            uint32_t pid = 0;
+            if (pi_pack_parse_segment_name(de->d_name, &pid)) {
                 char sp[PATH_MAX];
                 pi_pack_segment_path(s, pid, sp, sizeof(sp));
                 struct stat st;

@@ -1,9 +1,9 @@
 import { afterEach, test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync, writeSync, closeSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { join, win32 } from "node:path";
+import { dirname, join, win32 } from "node:path";
 import { getAgentDir, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import rollbackExtension, {
   capture as captureSnapshot,
@@ -26,12 +26,25 @@ import {
   isDestructiveCommand,
   mutationPaths,
   restoreFileState as restoreState,
+  seedStatMemo,
+  storeBlob,
   verifyBlobIntegrity,
   type FileState,
 } from "./journal.js";
-import { shutdownAllDaemonsSync } from "./native-store.js";
-import { currentSeq, mutations, parseRollbackControlCommand, parseRollbackPickerRequest } from "./targets.js";
+import {
+  daemonSocketPath,
+  nativeRpcAsync,
+  packGcCompactSync,
+  packReadBlobSync,
+  packVerifyBlobSync,
+  shutdownAllDaemonsSync,
+  shutdownDaemonSync,
+} from "./native-store.js";
+import { currentSeq, mutations, parseRollbackControlCommand, parseRollbackPickerRequest, rollbackGaps } from "./targets.js";
 import { buildRollbackPickerItems, buildRollbackPreview, filterRollbackPickerItems, truncateAnsi } from "./picker.js";
+import { createBackgroundTracking } from "./background.js";
+import { canonicalizePath } from "./workspace-roots.js";
+import { GAP_TYPE } from "./types.js";
 
 const cleanup: string[] = [];
 const testLayouts = new Map<string, string>();
@@ -2625,4 +2638,244 @@ test("rollback invalidates knownDirs when pruning empty createdDirs before resto
   assert.equal(existsSync(fileA), false);
   assert.equal(existsSync(fileB), true);
   assert.equal(readFileSync(fileB, "utf8"), "v2-b\n");
+});
+
+test("external manual edits made after daemon idle-exit are NOT erased by /rollback on subsequent turns", async () => {
+  const cwd = mkdtempSync(join(tmpdir(), "pi-rb-idle-watch-"));
+  cleanup.push(cwd);
+  const appFile = join(cwd, "app.ts");
+  const otherFile = join(cwd, "other.ts");
+  writeFileSync(appFile, "v0\n");
+
+  const run = harness(cwd, { seccompBash: false, overlayBash: false });
+  await run.handlers.agent_start!({}, run.ctx);
+  await run.handlers.turn_start!({ turnIndex: 0 }, run.ctx);
+  await run.handlers.tool_call!({ toolName: "write", input: { path: "app.ts" } }, run.ctx);
+  writeFileSync(appFile, "v1-turn1\n");
+  await run.handlers.turn_end!({ turnIndex: 0 }, run.ctx);
+
+  // Simulate daemon idle-exit clearing in-memory inotify session state
+  shutdownDaemonSync(testLayout("blobs"));
+
+  // User manually edits app.ts while daemon is gone, before Turn 2 begins
+  writeFileSync(appFile, "v2-user-manual\n");
+
+  await run.handlers.agent_start!({}, run.ctx);
+  await run.handlers.turn_start!({ turnIndex: 0 }, run.ctx);
+  await run.handlers.tool_call!({ toolName: "write", input: { path: "other.ts" } }, run.ctx);
+  writeFileSync(otherFile, "from-turn2\n");
+  await run.handlers.turn_end!({ turnIndex: 0 }, run.ctx);
+
+  // Roll back Turn 2: other.ts must be undone, user's manual v2-user-manual edit must remain intact!
+  await run.commands.rollback!("last", run.ctx);
+  assert.equal(existsSync(otherFile), false);
+  assert.equal(readFileSync(appFile, "utf8"), "v2-user-manual\n");
+});
+
+test("statMemo invalidates automatically when cross-process or direct Packfile GC replaces index.log", () => {
+  const cwd = mkdtempSync(join(tmpdir(), "pi-rb-statmemo-gc-"));
+  const blobRoot = mkdtempSync(join(tmpdir(), "pi-rb-statmemo-blobs-"));
+  cleanup.push(cwd, blobRoot);
+  const file = join(cwd, "unchanged.txt");
+  writeFileSync(file, "precious-content\n");
+
+  const st1 = captureState(file, blobRoot);
+  assert.equal(st1.kind, "file");
+  const lstat = lstatSync(file);
+  seedStatMemo(file, blobRoot, {
+    dev: lstat.dev,
+    ino: lstat.ino,
+    size: lstat.size,
+    mode: lstat.mode & 0o777,
+    mtimeMs: lstat.mtimeMs,
+    ctimeMs: lstat.ctimeMs,
+    blob: st1.blob,
+  }, Date.now() - 10_000);
+
+  // Simulate another process running GC and collecting all blobs (inode of index.log changes)
+  const gc = packGcCompactSync(blobRoot, []);
+  assert.equal(gc.ok, true);
+  assert.throws(() => packVerifyBlobSync(blobRoot, st1.blob), /Corrupt or missing/);
+
+  // Capturing the unchanged file again must miss stale statMemo and re-store its blob
+  const st2 = captureState(file, blobRoot);
+  assert.equal(st2.kind, "file");
+  assert.equal(st2.blob, st1.blob);
+  assert.equal(packReadBlobSync(blobRoot, st2.blob).toString("utf8"), "precious-content\n");
+});
+
+test("daemonSecurity: rejects invalid/missing restore kinds safely, defends index.log integer wraparound, uses 0700 socket dir, and handles 15B trailing LZ4 literals", async () => {
+  const cwd = mkdtempSync(join(tmpdir(), "pi-rb-sec-hardening-"));
+  const blobRoot = mkdtempSync(join(tmpdir(), "pi-rb-sec-blobs-"));
+  cleanup.push(cwd, blobRoot);
+
+  // 1. Secure 0700 socket directory owned by current UID
+  const sockPath = daemonSocketPath(blobRoot);
+  const sockDirSt = lstatSync(dirname(sockPath));
+  assert.equal(sockDirSt.isDirectory(), true);
+  assert.equal(sockDirSt.mode & 0o077, 0);
+  if (process.getuid) assert.equal(sockDirSt.uid, process.getuid());
+
+  // 2. preflight_and_restore rejects unknown or omitted kind without deleting existing files
+  const keepFile = join(cwd, "keep.txt");
+  writeFileSync(keepFile, "must-survive\n");
+  const badKindRes = await nativeRpcAsync<{ ok: boolean; error?: string }>(blobRoot, {
+    op: "preflight_and_restore",
+    ops: [{ path: keepFile, kind: "bogus" }],
+  });
+  assert.equal(badKindRes.ok, false);
+  assert.match(badKindRes.error ?? "", /Invalid kind/i);
+  assert.equal(readFileSync(keepFile, "utf8"), "must-survive\n");
+
+  const missingKindRes = await nativeRpcAsync<{ ok: boolean; error?: string }>(blobRoot, {
+    op: "preflight_and_restore",
+    ops: [{ path: keepFile }],
+  });
+  assert.equal(missingKindRes.ok, false);
+  assert.match(missingKindRes.error ?? "", /Invalid kind/i);
+  assert.equal(readFileSync(keepFile, "utf8"), "must-survive\n");
+
+  // 3. LZ4 trailing literal of exact 15 bytes (last_lit % 255 == 15) round-trips cleanly
+  const prefix = Buffer.from("ABCD".repeat(30), "utf8"); // compressible match prefix
+  const tail15 = Buffer.from("0123456789abcde", "utf8"); // 15 trailing literal bytes
+  const payload = Buffer.concat([prefix, tail15]);
+  const lzDigest = storeBlob(payload, blobRoot);
+  assert.equal(Buffer.compare(packReadBlobSync(blobRoot, lzDigest), payload), 0);
+
+  // 4. Corrupt index.log record with stored_len near UINT64_MAX (wraparound attack) fails closed
+  shutdownDaemonSync(blobRoot);
+  const idxPath = join(blobRoot, "packs", "index.log");
+  const evilRec = Buffer.alloc(64);
+  const fakeDigest = Buffer.from("aa".repeat(32), "hex");
+  fakeDigest.copy(evilRec, 0); // digest
+  evilRec.writeUInt32LE(1, 32); // pack_id = 1
+  evilRec.writeUInt8(1, 36); // kind = WHOLE
+  evilRec.writeUInt8(0, 37); // codec = RAW
+  evilRec.writeBigUInt64LE(0n, 40); // offset
+  evilRec.writeBigUInt64LE(10n, 48); // raw_len
+  evilRec.writeBigUInt64LE(0xffffffffffffffcen, 56); // stored_len = UINT64_MAX - 49 (total_frame wraps to 10)
+  const idxFd = openSync(idxPath, "a");
+  try {
+    writeSync(idxFd, evilRec);
+  } finally {
+    closeSync(idxFd);
+  }
+  assert.throws(() => packVerifyBlobSync(blobRoot, fakeDigest.toString("hex")), /Corrupt or missing/);
+});
+
+test("rollback restores a file replaced by a directory (createdDirs + nested files) across fast and fallback paths, and redo reapplies cleanly", async () => {
+  const cwd = mkdtempSync(join(tmpdir(), "pi-rb-file-to-dir-"));
+  cleanup.push(cwd);
+  const fooPath = join(cwd, "foo");
+  writeFileSync(fooPath, "original-file-content\n");
+
+  const run = harness(cwd, { seccompBash: false, overlayBash: false });
+  await run.handlers.agent_start!({}, run.ctx);
+  await run.handlers.turn_start!({ turnIndex: 0 }, run.ctx);
+  await run.commands.checkpoint!("before-dir-swap", run.ctx);
+  await run.handlers.tool_call!({ toolName: "bash", input: { command: "rm -f foo && mkdir foo && echo nested > foo/bar.txt" } }, run.ctx);
+  rmSync(fooPath, { force: true });
+  mkdirSync(fooPath, { recursive: true });
+  writeFileSync(join(fooPath, "bar.txt"), "nested\n");
+  await run.handlers.turn_end!({ turnIndex: 0 }, run.ctx);
+
+  // Reconcile foo/bar.txt created inside foo
+  assert.equal(lstatSync(fooPath).isDirectory(), true);
+
+  await run.commands.rollback!("before-dir-swap", run.ctx);
+  assert.equal(lstatSync(fooPath).isFile(), true, "foo must be restored back to a regular file");
+  assert.equal(readFileSync(fooPath, "utf8"), "original-file-content\n");
+
+  await run.commands.redo!("", run.ctx);
+  assert.equal(lstatSync(fooPath).isDirectory(), true);
+  assert.equal(readFileSync(join(fooPath, "bar.txt"), "utf8"), "nested\n");
+});
+
+test("rollbackGaps recognizes tracee-read-denied, background retires dead missing-report tasks cleanly, and canonicalizePath resolves symlink ancestors", async () => {
+  const base = mkdtempSync(join(tmpdir(), "pi-rb-misc-fixes-"));
+  cleanup.push(base);
+
+  // 1. tracee-read-denied appears in rollbackGaps
+  const mockCtx = {
+    sessionManager: {
+      getBranch: () => [
+        { id: "e1", type: "custom", customType: GAP_TYPE, data: { version: 1, seq: 1, reason: "tracee-read-denied", detail: "EPERM", createdAt: 1 } },
+      ],
+    },
+  };
+  const gaps = rollbackGaps(mockCtx);
+  assert.equal(gaps.length, 1);
+  assert.equal(gaps[0]!.data.reason, "tracee-read-denied");
+
+  // 2. canonicalizePath resolves symlink ancestors even when leaf does not exist yet
+  const realRoot = join(base, "real-root");
+  const linkRoot = join(base, "link-root");
+  mkdirSync(realRoot, { recursive: true });
+  symlinkSync(realRoot, linkRoot);
+  assert.equal(canonicalizePath(join(linkRoot, "future", "dir")), join(realpathSync(realRoot), "future", "dir"));
+
+  // 3. background tracking retires a dead task missing its final .json report via markGap instead of wedging forever
+  const bgRoot = join(base, "bg-store");
+  const sessionId = "bg-dead-session";
+  const token = "11111111-2222-4333-8444-555555555555";
+  const owner = safeHash(sessionId);
+  const taskDir = join(bgRoot, "sessions", owner, "background", token);
+  mkdirSync(taskDir, { recursive: true });
+  writeFileSync(join(taskDir, "task.json"), JSON.stringify({ id: "bg_dead", owner, token, watch: false, runs: 1 }));
+  writeFileSync(join(taskDir, "0.jsonl"), JSON.stringify({ us: 1, path: join(base, "f.txt"), before: { kind: "missing" } }) + "\n");
+
+  const listeners = new Map<string, Array<(data: unknown) => void>>();
+  const appended: Array<{ customType: string; data: unknown }> = [];
+  const entries = [
+    { id: "open-1", type: "custom", customType: "pi-rollback-background", data: { id: "bg_dead", owner, token, watch: false } },
+  ];
+  const mockPi = {
+    appendEntry: (customType: string, data: unknown) => {
+      appended.push({ customType, data });
+      entries.push({ id: `e-${entries.length}`, type: "custom", customType, data } as typeof entries[number]);
+    },
+    events: {
+      on: (ev: string, fn: (data: unknown) => void) => {
+        const list = listeners.get(ev) ?? [];
+        list.push(fn);
+        listeners.set(ev, list);
+      },
+      emit: (ev: string, data: unknown) => {
+        for (const fn of listeners.get(ev) ?? []) fn(data);
+      },
+    },
+  } as unknown as ExtensionAPI;
+
+  mockPi.events.on("pi-rollback:background-control-v1", (raw) => {
+    const req = raw as { available?: boolean; running?: boolean };
+    req.available = true;
+    req.running = false;
+  });
+
+  const bg = createBackgroundTracking(mockPi, {
+    root: bgRoot,
+    maxFiles: 1000,
+    maxBytes: 1024 * 1024,
+    maxFileBytes: 1024 * 1024,
+    drainMs: 100,
+    ignorePaths: [],
+    enabled: () => true,
+    navigating: () => false,
+    append: () => {},
+  });
+  const bgCtx = {
+    hasUI: false,
+    ui: { notify() {}, setStatus() {}, setWidget() {}, setFooter() {} },
+    cwd: base,
+    sessionManager: {
+      getSessionId: () => sessionId,
+      getBranch: () => entries,
+    },
+  } as unknown as Parameters<typeof bg.sync>[0];
+
+  await assert.rejects(() => bg.sync(bgCtx), /missing final monitor report/);
+  assert.equal(appended.some((e) => e.customType === GAP_TYPE), true, "dead task without .json must record a gap");
+  assert.equal(appended.some((e) => e.customType === "pi-rollback-background-closed"), true, "dead task without .json must be closed");
+  // Next sync succeeds cleanly instead of wedging every future turn
+  await bg.sync(bgCtx);
 });

@@ -597,11 +597,13 @@ export async function execWithSeccompCow(
         ? spawn("sudo", ["-n", probe.binaryPath!, ...cowArgs], {
             cwd,
             env: safeSudoEnv(),
+            detached: true,
             stdio: ["ignore", "pipe", "pipe"],
           })
         : spawn(probe.binaryPath!, cowArgs, {
             cwd,
             env: mergedEnv,
+            detached: true,
             stdio: ["ignore", "pipe", "pipe"],
           });
 
@@ -611,10 +613,32 @@ export async function execWithSeccompCow(
       let killTimer: ReturnType<typeof setTimeout> | undefined;
       let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
 
+      const sendSignal = (sig: "SIGTERM" | "SIGKILL"): void => {
+        if (child.pid === undefined) return;
+        if (usePrivilegedSudo) {
+          const sigArg = sig === "SIGTERM" ? "-TERM" : "-KILL";
+          try {
+            const killer = spawn("sudo", ["-n", "kill", sigArg, "--", `-${child.pid}`], {
+              stdio: "ignore",
+              env: safeSudoEnv(),
+            });
+            killer.on("error", () => {});
+            killer.unref();
+          } catch {}
+          return;
+        }
+        try {
+          process.kill(-child.pid, sig);
+        } catch {
+          try { child.kill(sig); } catch {}
+        }
+      };
+
       const terminate = (): void => {
-        try { child.kill("SIGTERM"); } catch {}
+        sendSignal("SIGTERM");
+        if (killTimer) clearTimeout(killTimer);
         killTimer = setTimeout(() => {
-          try { child.kill("SIGKILL"); } catch {}
+          sendSignal("SIGKILL");
         }, 1500);
         killTimer.unref?.();
       };

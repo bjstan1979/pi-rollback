@@ -8,6 +8,7 @@ import {
   bashPathHints,
   canonicalMutationPath,
   captureFileState,
+  clearFileStateCache,
   defaultBlobRoot,
   defaultSnapshotRoot,
   type FileState,
@@ -239,9 +240,17 @@ function preflightFileMutations(
   blobRoot?: string,
 ): void {
   const priorRoots: string[] = [];
+  const createdDirs = new Set<string>();
+  if (side === "before") {
+    for (const mutation of selected) {
+      if (mutation.kind !== "root" && mutation.createdDirs?.length) {
+        for (const dir of mutation.createdDirs) createdDirs.add(dir);
+      }
+    }
+  }
   const verifiedBlobs = new Set<string>();
   const checkFile = (path: string, state: FileState): void => {
-    if (priorRoots.some((root) => isWithin(root, path))) {
+    if ((side === "before" && createdDirs.has(path)) || priorRoots.some((root) => isWithin(root, path))) {
       verifyBlobIntegrity(state, blobRoot, verifiedBlobs);
     } else {
       verifyRestoreFileState(path, state, blobRoot, verifiedBlobs);
@@ -294,6 +303,24 @@ async function applyMutation(
         applied.push(undo);
         count += 1;
       }
+    } else if (mutation.createdDirs?.length) {
+      for (let i = changes.length - 1; i >= 0; i -= 1) {
+        const ch = changes[i]!;
+        if (ch.before.kind !== "missing") continue;
+        const undo: AppliedState = { kind: "file", path: ch.path, state: captureFileState(ch.path, blobRoot, ioOptions) };
+        restoreFileState(ch.path, ch.before, blobRoot, ioOptions);
+        applied.push(undo);
+        count += 1;
+      }
+      pruneCreatedDirsForRollback(mutation.createdDirs, applied, ioOptions.knownDirs);
+      for (let i = changes.length - 1; i >= 0; i -= 1) {
+        const ch = changes[i]!;
+        if (ch.before.kind === "missing") continue;
+        const undo: AppliedState = { kind: "file", path: ch.path, state: captureFileState(ch.path, blobRoot, ioOptions) };
+        restoreFileState(ch.path, ch.before, blobRoot, ioOptions);
+        applied.push(undo);
+        count += 1;
+      }
     } else {
       for (let i = changes.length - 1; i >= 0; i -= 1) {
         const ch = changes[i]!;
@@ -302,7 +329,6 @@ async function applyMutation(
         applied.push(undo);
         count += 1;
       }
-      pruneCreatedDirsForRollback(mutation.createdDirs, applied, ioOptions.knownDirs);
     }
     return { files: count };
   }
@@ -463,30 +489,41 @@ async function applyMutationsFast(
     if (side === "before") fileGuards.push({ path, state });
   }
 
-  const res = await packPreflightAndRestoreAsync(resolvedBlobRoot, opsList, true);
-  if (!res.ok) {
-    throw new Error(res.error ?? "Rollback restore failed");
-  }
-
-  const now = Date.now();
-  for (let i = 0; i < (res.results?.length ?? 0); i += 1) {
-    const r = res.results![i]!;
-    if (r.undo) applied.push({ kind: "file", path: r.path, state: r.undo });
-    const targetState = finalOps.get(r.path);
-    if (targetState?.kind === "file" && r.dev !== undefined && r.ino !== undefined && r.size !== undefined) {
-      seedStatMemo(r.path, resolvedBlobRoot, {
-        dev: r.dev,
-        ino: r.ino,
-        size: r.size,
-        mode: targetState.mode,
-        mtimeMs: r.mtime_ms ?? 0,
-        ctimeMs: r.ctime_ms ?? 0,
-        blob: targetState.blob,
-      }, now);
+  const applyRestoreOps = async (ops: RestoreOpInput[]): Promise<void> => {
+    if (ops.length === 0) return;
+    const res = await packPreflightAndRestoreAsync(resolvedBlobRoot, ops, true);
+    if (!res.ok) {
+      throw new Error(res.error ?? "Rollback restore failed");
     }
-  }
+    const now = Date.now();
+    for (let i = 0; i < (res.results?.length ?? 0); i += 1) {
+      const r = res.results![i]!;
+      if (r.undo) applied.push({ kind: "file", path: r.path, state: r.undo });
+      const targetState = finalOps.get(r.path);
+      if (targetState?.kind === "file" && r.dev !== undefined && r.ino !== undefined && r.size !== undefined) {
+        seedStatMemo(r.path, resolvedBlobRoot, {
+          dev: r.dev,
+          ino: r.ino,
+          size: r.size,
+          mode: targetState.mode,
+          mtimeMs: r.mtime_ms ?? 0,
+          ctimeMs: r.ctime_ms ?? 0,
+          blob: targetState.blob,
+        }, now);
+      }
+    }
+  };
 
-  if (side === "before") pruneCreatedDirsForRollback(allDirs, applied);
+  if (side === "before" && allDirs.length > 0) {
+    const missingOps = opsList.filter((op) => op.kind === "missing");
+    const restoreOps = opsList.filter((op) => op.kind !== "missing");
+    await applyRestoreOps(missingOps);
+    pruneCreatedDirsForRollback(allDirs, applied);
+    await applyRestoreOps(restoreOps);
+  } else {
+    await applyRestoreOps(opsList);
+    if (side === "before") pruneCreatedDirsForRollback(allDirs, applied);
+  }
 
   return side === "before"
     ? { files, fileGuards, rootGuards: [] }
@@ -904,8 +941,10 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
       flushPendingFiles(ctx, onlyOrigin);
       const onlyPath = items[0]!.path;
       if (!watchedPaths.has(onlyPath)) {
-        watchedPaths.add(onlyPath);
-        try { await packWatchRegisterAsync(resolvedBlobRoot, ctx.sessionManager.getSessionId(), [onlyPath]); } catch {}
+        try {
+          await packWatchRegisterAsync(resolvedBlobRoot, ctx.sessionManager.getSessionId(), [onlyPath]);
+          watchedPaths.add(onlyPath);
+        } catch {}
       }
       return;
     }
@@ -946,7 +985,6 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
           }
         }
         if (!watchedPaths.has(item.path)) {
-          watchedPaths.add(item.path);
           newWatchPaths.push(item.path);
         }
       }
@@ -957,7 +995,10 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
     }
     appendFileBatch(ctx, changes, createdDirs, "tool");
     if (newWatchPaths.length > 0) {
-      try { await packWatchRegisterAsync(resolvedBlobRoot, ctx.sessionManager.getSessionId(), newWatchPaths); } catch {}
+      try {
+        await packWatchRegisterAsync(resolvedBlobRoot, ctx.sessionManager.getSessionId(), newWatchPaths);
+        for (const p of newWatchPaths) watchedPaths.add(p);
+      } catch {}
     }
   };
 
@@ -1017,48 +1058,45 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
     if (latestFiles.size === 0) return;
 
     const sessionId = ctx.sessionManager.getSessionId();
+    let drain: { overflow: boolean; dirty: string[] } = { overflow: true, dirty: [] };
+    try {
+      drain = await packWatchDrainAsync(resolvedBlobRoot, sessionId);
+    } catch {
+      drain = { overflow: true, dirty: [] };
+    }
+    if (drain.overflow) {
+      watchedPaths.clear();
+    }
+
     const unwatched: string[] = [];
     for (const path of latestFiles.keys()) {
       if (!watchedPaths.has(path)) {
-        watchedPaths.add(path);
         unwatched.push(path);
       }
     }
     if (unwatched.length > 0) {
-      try { await packWatchRegisterAsync(resolvedBlobRoot, sessionId, unwatched); } catch {}
+      try {
+        await packWatchRegisterAsync(resolvedBlobRoot, sessionId, unwatched);
+        for (const path of unwatched) watchedPaths.add(path);
+      } catch {}
     }
 
     const skipMissing = !full && latestFiles.size > EXTERNAL_MISSING_SKIP_THRESHOLD;
     let inspectPaths: string[];
-    if (full) {
-      try { await packWatchDrainAsync(resolvedBlobRoot, sessionId); } catch {}
+    if (full || drain.overflow) {
       inspectPaths = [];
       for (const [path, before] of latestFiles) {
         if (skipMissing && before.kind === "missing") continue;
         inspectPaths.push(path);
       }
     } else {
-      let drain: { overflow: boolean; dirty: string[] } = { overflow: true, dirty: [] };
-      try {
-        drain = await packWatchDrainAsync(resolvedBlobRoot, sessionId);
-      } catch {
-        drain = { overflow: true, dirty: [] };
+      const set = new Set<string>();
+      for (const p of drain.dirty) if (latestFiles.has(p)) set.add(p);
+      for (const p of unwatched) {
+        const st = latestFiles.get(p);
+        if (st && !(skipMissing && st.kind === "missing")) set.add(p);
       }
-      if (drain.overflow) {
-        inspectPaths = [];
-        for (const [path, before] of latestFiles) {
-          if (skipMissing && before.kind === "missing") continue;
-          inspectPaths.push(path);
-        }
-      } else {
-        const set = new Set<string>();
-        for (const p of drain.dirty) if (latestFiles.has(p)) set.add(p);
-        for (const p of unwatched) {
-          const st = latestFiles.get(p);
-          if (st && !(skipMissing && st.kind === "missing")) set.add(p);
-        }
-        inspectPaths = [...set];
-      }
+      inspectPaths = [...set];
     }
 
     if (inspectPaths.length === 0) return;
@@ -1221,6 +1259,7 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
     emittedUsernsNote = false;
     labeledEntries.clear();
     watchedPaths.clear();
+    clearFileStateCache();
     referencedMemo = undefined;
     agentRun = 0;
     rollbackDisabled = false;

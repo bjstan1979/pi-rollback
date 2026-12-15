@@ -1,6 +1,7 @@
 import {
   AUTO_TURN_LABEL,
   CHECKPOINT_TYPE,
+  GAP_REASONS,
   GAP_TYPE,
   GENERATED_LABEL,
   MUTATION_TYPE,
@@ -69,6 +70,8 @@ export function countMutationFiles(selected: readonly Mutation[]): number {
   return total;
 }
 
+const GAP_REASON_SET: ReadonlySet<string> = new Set(GAP_REASONS);
+
 export function rollbackGaps(ctx: BranchContext): Array<{ entryId: string; index: number; data: RollbackGapRecord }> {
   const entries = activeEntries(ctx);
   const gaps: Array<{ entryId: string; index: number; data: RollbackGapRecord }> = [];
@@ -76,10 +79,7 @@ export function rollbackGaps(ctx: BranchContext): Array<{ entryId: string; index
     const entry = entries[i]!;
     if (entry.type !== "custom" || entry.customType !== GAP_TYPE) continue;
     const data = entry.data as Partial<RollbackGapRecord> | undefined;
-    if (
-      data?.version === 1
-      && (data.reason === "background" || data.reason === "disabled" || data.reason === "bulk-cap" || data.reason === "network-mount" || data.reason === "large-file")
-    ) {
+    if (data?.version === 1 && typeof data.reason === "string" && GAP_REASON_SET.has(data.reason)) {
       gaps.push({ entryId: entry.id, index: i, data: data as RollbackGapRecord });
     }
   }

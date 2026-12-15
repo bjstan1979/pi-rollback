@@ -1685,8 +1685,15 @@ function rollbackPartialOverlayCommit(
   createdDirs: Set<string>,
   blobRoot: string,
 ): void {
-  const recorded = [...changes.values()];
-  for (const change of recorded.reverse()) {
+  for (const dir of [...createdDirs].sort((a, b) => a.length - b.length)) {
+    try {
+      const st = lstatSync(dir);
+      if (st.isDirectory() && (st.mode & 0o700) !== 0o700) chmodSync(dir, (st.mode & 0o777) | 0o700);
+    } catch {}
+  }
+  const recorded = [...changes.values()].reverse();
+  for (const change of recorded) {
+    if (change.before.kind !== "missing") continue;
     try {
       restoreFileState(change.path, change.before, blobRoot);
     } catch {
@@ -1695,6 +1702,14 @@ function rollbackPartialOverlayCommit(
   }
   for (const dir of [...createdDirs].sort((a, b) => b.length - a.length)) {
     removeEmptyDirSafe(dir);
+  }
+  for (const change of recorded) {
+    if (change.before.kind === "missing") continue;
+    try {
+      restoreFileState(change.path, change.before, blobRoot);
+    } catch {
+      // Best-effort recovery; never mask the original commit failure.
+    }
   }
 }
 

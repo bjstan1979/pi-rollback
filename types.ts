@@ -127,10 +127,21 @@ export interface RollbackStateRecord {
   updatedAt: number;
 }
 
+export const GAP_REASONS = [
+  "background",
+  "disabled",
+  "bulk-cap",
+  "network-mount",
+  "large-file",
+  "tracee-read-denied",
+] as const;
+
+export type RollbackGapReason = (typeof GAP_REASONS)[number];
+
 export interface RollbackGapRecord {
   version: 1;
   seq: number;
-  reason: "background" | "disabled" | "bulk-cap" | "network-mount" | "large-file" | "tracee-read-denied";
+  reason: RollbackGapReason;
   detail: string;
   createdAt: number;
 }

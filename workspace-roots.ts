@@ -1,8 +1,9 @@
-import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import { getAgentDir, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
+  canonicalMutationPath,
   defaultSnapshotRoot,
   expandHomePrefix,
   isCanonicalWithinPath,
@@ -39,8 +40,7 @@ export async function projectRoot(pi: ExtensionAPI, path: string): Promise<strin
 }
 
 export function canonicalizePath(path: string): string {
-  const absolute = resolve(path);
-  return existsSync(absolute) ? realpathSync(absolute) : absolute;
+  return canonicalMutationPath(path, "/");
 }
 
 /**

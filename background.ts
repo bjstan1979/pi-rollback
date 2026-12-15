@@ -260,7 +260,6 @@ export function createBackgroundTracking(pi: ExtensionAPI, settings: Settings) {
       try {
         const dir = taskDir(sessionId, task.token);
         const runs = countRuns(dir, task);
-        if (!task.watch && runs !== 1) throw new Error("missing launch journal");
         const status = control("status", sessionId, task);
         const reportReady = () => !runs || existsSync(join(dir, (runs - 1) + ".json"));
         if (stop && status.running && (task.watch || !reportReady())) {
@@ -277,12 +276,15 @@ export function createBackgroundTracking(pi: ExtensionAPI, settings: Settings) {
         const running = !stop && (task.watch ? status.running !== false : !reportReady() && status.running === true);
         const rows: Touch[] = [];
         try {
+          if (!task.watch && runs !== 1) throw new Error("missing launch journal");
           if (task.through > runs) throw new Error("missing watch journals");
           for (let i = task.through; i < runs; ++i) {
             readRun(join(dir, String(i)), running && i === runs - 1, rows, dirs);
           }
         } catch (error) {
-          if (!running && reportReady()) markGap(task.id + ": " + String(error), [task]);
+          if (!running && (reportReady() || stop || (status.available && status.running !== true))) {
+            markGap(task.id + ": " + String(error), [task]);
+          }
           throw error;
         }
         for (const row of rows) touches.push({ ...row, task });
