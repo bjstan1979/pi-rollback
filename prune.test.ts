@@ -713,3 +713,17 @@ test("pruneBlobs fails closed on unreadable manifestBlob and enforces correct mi
   assert.deepEqual(overCap.errors, []);
   assert.throws(() => packVerifyBlobSync(blobRoot, smallWaste), /Corrupt or missing/);
 });
+
+test("pruneSnapshots treats native bin directory as reserved without reporting it in skipped", () => {
+  const layoutRoot = root();
+  mkdirSync(join(layoutRoot, "bin"), { recursive: true });
+  writeFileSync(join(layoutRoot, "bin", "pi-rb-cow-test"), "binary");
+  const report = pruneSnapshots({
+    layoutRoot,
+    mode: "normal",
+    config: { enabled: true, retentionMs: DAY, maxBytes: 0, intervalMs: 0, migrationGraceMs: 0 },
+  });
+  assert.deepEqual(report.errors, []);
+  assert.equal(report.skipped.includes("bin"), false);
+  assert.equal(existsSync(join(layoutRoot, "bin", "pi-rb-cow-test")), true);
+});

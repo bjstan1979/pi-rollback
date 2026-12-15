@@ -577,7 +577,7 @@ function enumerateCandidates(layoutRoot: string, mode: PruneMode, skipped: strin
       }
     } else if (HASH.test(entry.name)) {
       add(path, entry.name);
-    } else if (!["blobs", ".leases", ".trash", ".tmp", ".prune-lock", ".prune-lock-reclaim", ".last-prune.json", "locks"].includes(entry.name)) {
+    } else if (!["blobs", "bin", ".leases", ".trash", ".tmp", ".prune-lock", ".prune-lock-reclaim", ".last-prune.json", "locks"].includes(entry.name)) {
       skipped.push(entry.name);
     }
   }

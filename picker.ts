@@ -775,7 +775,9 @@ export async function openRollbackPicker(
                 shown += 1;
               }
             }
-            const remaining = (preview.files.length + preview.roots.length) - shown;
+            const totalItems = preview.files.length + preview.roots.length
+              + (preview.files.length === 0 ? preview.createdDirs.length : 0);
+            const remaining = totalItems - shown;
             if (remaining > 0) {
               lines.push(truncateAnsi(fg("muted", `    … and ${remaining} more`), safeWidth));
             }

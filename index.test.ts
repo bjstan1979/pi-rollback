@@ -37,6 +37,8 @@ import {
   packGcCompactSync,
   packReadBlobSync,
   packVerifyBlobSync,
+  packWatchDrainAsync,
+  packWatchRegisterAsync,
   shutdownAllDaemonsSync,
   shutdownDaemonSync,
 } from "./native-store.js";
@@ -2878,4 +2880,52 @@ test("rollbackGaps recognizes tracee-read-denied, background retires dead missin
   assert.equal(appended.some((e) => e.customType === "pi-rollback-background-closed"), true, "dead task without .json must be closed");
   // Next sync succeeds cleanly instead of wedging every future turn
   await bg.sync(bgCtx);
+});
+
+test("rollback tool blocks concurrent duplicate calls, rejects slash continuePrompt, snapshot-store allows ..foo, and daemon watches 6000 paths in O(N)", async () => {
+  const cwd = mkdtempSync(join(tmpdir(), "pi-rb-opt-fixes-"));
+  const store = mkdtempSync(join(tmpdir(), "pi-rb-opt-store-"));
+  const blobs = mkdtempSync(join(tmpdir(), "pi-rb-opt-blobs-"));
+  cleanup.push(cwd, store, blobs);
+
+  // 1. snapshot-store allows legitimate ..foo filenames
+  const dotdotFile = join(cwd, "..foo");
+  writeFileSync(dotdotFile, "v1\n");
+  const piMock = mockPi();
+  const snap1 = await captureSnapshot(piMock, cwd, store);
+  writeFileSync(dotdotFile, "v2\n");
+  await restoreSnapshot(piMock, cwd, snap1, store);
+  assert.equal(readFileSync(dotdotFile, "utf8"), "v1\n");
+
+  // 2. rollback tool sets pendingToolRollback synchronously before sendUserMessage resolves and rejects slash continuePrompt
+  const run = harness(cwd, { seccompBash: false, overlayBash: false });
+  await run.handlers.agent_start!({}, run.ctx);
+  await run.handlers.turn_start!({ turnIndex: 0 }, run.ctx);
+  await run.commands.checkpoint!("cp1", run.ctx);
+  await run.handlers.turn_end!({ turnIndex: 0 }, run.ctx);
+  await assert.rejects(
+    () => run.toolDefs.rollback.execute("c0", { targetLabel: "cp1", continuePrompt: "/rollback last" }, undefined, undefined, run.ctx),
+    /cannot start with '\/'/,
+  );
+  const first = run.toolDefs.rollback.execute("c1", { targetLabel: "cp1" }, undefined, undefined, run.ctx);
+  const blocked = await run.handlers.tool_call!({ toolName: "rollback", input: { targetLabel: "cp1" } }, run.ctx);
+  assert.equal(blocked?.block, true);
+  assert.equal(blocked?.terminate, true);
+  await first;
+
+  // 3. Daemon watch_register + watch_drain with 6,000 files uses O(1) hash set
+  const watchDir = join(cwd, "many");
+  mkdirSync(watchDir, { recursive: true });
+  const paths: string[] = [];
+  for (let i = 0; i < 6000; i += 1) {
+    paths.push(join(watchDir, `f-${i}.txt`));
+  }
+  writeFileSync(paths[42]!, "initial\n");
+  const t0 = Date.now();
+  await packWatchRegisterAsync(blobs, "s-hash-6k", paths);
+  writeFileSync(paths[42]!, "modified\n");
+  const drain = await packWatchDrainAsync(blobs, "s-hash-6k");
+  assert.equal(drain.ok, true);
+  assert.equal(Date.now() - t0 < 5000, true, "6,000-file watch_register/drain must run quickly without O(N^2) scan");
+  assert.equal(drain.overflow || drain.dirty.includes(paths[42]!), true);
 });

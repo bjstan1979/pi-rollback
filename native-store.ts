@@ -255,6 +255,10 @@ class UdsClient {
     });
   }
 
+  isConnected(): boolean {
+    return Boolean(this.socket && !this.socket.destroyed);
+  }
+
   close(): void {
     this.failAll(new Error("Client closed"));
   }
@@ -266,15 +270,11 @@ const spawnedDaemons = new Map<string, { sockPath: string; pid?: number }>();
 async function ensureDaemonAsync(blobRoot: string): Promise<UdsClient> {
   const root = ensurePackDir(blobRoot);
   const sockPath = daemonSocketPath(root);
-  let client = clients.get(root);
+  const client = clients.get(root);
   if (client) {
-    try {
-      const pong = await client.send({ op: "ping" });
-      if (pong?.ok) return client;
-    } catch {
-      client.close();
-      clients.delete(root);
-    }
+    if (client.isConnected()) return client;
+    client.close();
+    clients.delete(root);
   }
 
   // Try connecting to an already-running daemon first

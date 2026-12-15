@@ -384,13 +384,99 @@ static const char *pi_json_get_str(const PiJsonVal *obj, const char *key) {
 /* -------------------- Daemon State & Inotify Watch Tracker -------------------- */
 
 typedef struct {
+    char **keys;
+    size_t cap;
+    size_t len;
+} PiDaemonStrSet;
+
+static uint64_t pi_dset_hash(const char *s) {
+    uint64_t h = 14695981039346656037ULL;
+    for (const unsigned char *p = (const unsigned char *)s; *p; ++p) {
+        h ^= *p;
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static bool pi_dset_init(PiDaemonStrSet *set, size_t cap) {
+    size_t p2 = 64;
+    while (p2 < cap) p2 *= 2;
+    set->keys = calloc(p2, sizeof(char *));
+    if (!set->keys) { set->cap = 0; set->len = 0; return false; }
+    set->cap = p2;
+    set->len = 0;
+    return true;
+}
+
+static void pi_dset_free(PiDaemonStrSet *set) {
+    if (set->keys) {
+        for (size_t i = 0; i < set->cap; ++i) free(set->keys[i]);
+        free(set->keys);
+    }
+    set->keys = NULL;
+    set->cap = 0;
+    set->len = 0;
+}
+
+static void pi_dset_clear(PiDaemonStrSet *set) {
+    if (set->keys) {
+        for (size_t i = 0; i < set->cap; ++i) {
+            if (set->keys[i]) {
+                free(set->keys[i]);
+                set->keys[i] = NULL;
+            }
+        }
+    }
+    set->len = 0;
+}
+
+static bool pi_dset_grow(PiDaemonStrSet *set) {
+    size_t ncap = set->cap ? set->cap * 2 : 64;
+    char **nkeys = calloc(ncap, sizeof(char *));
+    if (!nkeys) return false;
+    for (size_t i = 0; i < set->cap; ++i) {
+        if (!set->keys[i]) continue;
+        size_t idx = (size_t)(pi_dset_hash(set->keys[i]) & (ncap - 1));
+        while (nkeys[idx]) idx = (idx + 1) & (ncap - 1);
+        nkeys[idx] = set->keys[i];
+    }
+    free(set->keys);
+    set->keys = nkeys;
+    set->cap = ncap;
+    return true;
+}
+
+static bool pi_dset_has(const PiDaemonStrSet *set, const char *s) {
+    if (!set->keys || set->cap == 0) return false;
+    size_t idx = (size_t)(pi_dset_hash(s) & (set->cap - 1));
+    while (set->keys[idx]) {
+        if (strcmp(set->keys[idx], s) == 0) return true;
+        idx = (idx + 1) & (set->cap - 1);
+    }
+    return false;
+}
+
+static bool pi_dset_add(PiDaemonStrSet *set, const char *s) {
+    if (!set->keys && !pi_dset_init(set, 64)) return false;
+    if ((set->len + 1) * 10 >= set->cap * 7) {
+        if (!pi_dset_grow(set)) return false;
+    }
+    size_t idx = (size_t)(pi_dset_hash(s) & (set->cap - 1));
+    while (set->keys[idx]) {
+        if (strcmp(set->keys[idx], s) == 0) return false;
+        idx = (idx + 1) & (set->cap - 1);
+    }
+    char *copy = strdup(s);
+    if (!copy) return false;
+    set->keys[idx] = copy;
+    set->len += 1;
+    return true;
+}
+
+typedef struct {
     char *session;
-    char **watched;
-    size_t watched_count;
-    size_t watched_cap;
-    char **dirty;
-    size_t dirty_count;
-    size_t dirty_cap;
+    PiDaemonStrSet watched;
+    PiDaemonStrSet dirty;
     bool overflow;
 } PiWatchSession;
 
@@ -435,31 +521,9 @@ static PiWatchSession *pi_watch_find_or_add_session(PiDaemonCtx *ctx, const char
     PiWatchSession *s = &ctx->sessions[ctx->session_count++];
     memset(s, 0, sizeof(*s));
     s->session = copy;
+    pi_dset_init(&s->watched, 64);
+    pi_dset_init(&s->dirty, 32);
     return s;
-}
-
-static bool pi_str_list_add_unique(char ***arr, size_t *cnt, size_t *cap, const char *val) {
-    for (size_t i = 0; i < *cnt; ++i) {
-        if (strcmp((*arr)[i], val) == 0) return false;
-    }
-    if (*cnt == *cap) {
-        size_t ncap = *cap ? (*cap * 2) : 64;
-        char **na = realloc(*arr, ncap * sizeof(char *));
-        if (!na) return false;
-        *arr = na;
-        *cap = ncap;
-    }
-    char *copy = strdup(val);
-    if (!copy) return false;
-    (*arr)[(*cnt)++] = copy;
-    return true;
-}
-
-static bool pi_str_list_has(char *const *arr, size_t cnt, const char *val) {
-    for (size_t i = 0; i < cnt; ++i) {
-        if (strcmp(arr[i], val) == 0) return true;
-    }
-    return false;
 }
 
 static void pi_watch_add_dir(PiDaemonCtx *ctx, const char *dir) {
@@ -533,8 +597,8 @@ static void pi_daemon_process_inotify(PiDaemonCtx *ctx) {
                         if (pi_pack_join2(strcmp(dir, "/") == 0 ? "" : dir, ev->name, full, sizeof(full))) {
                             for (size_t si = 0; si < ctx->session_count; ++si) {
                                 PiWatchSession *s = &ctx->sessions[si];
-                                if (pi_str_list_has(s->watched, s->watched_count, full)) {
-                                    pi_str_list_add_unique(&s->dirty, &s->dirty_count, &s->dirty_cap, full);
+                                if (pi_dset_has(&s->watched, full)) {
+                                    pi_dset_add(&s->dirty, full);
                                 }
                             }
                         }
@@ -542,10 +606,12 @@ static void pi_daemon_process_inotify(PiDaemonCtx *ctx) {
                         size_t dlen = strlen(dir);
                         for (size_t si = 0; si < ctx->session_count; ++si) {
                             PiWatchSession *s = &ctx->sessions[si];
-                            for (size_t wi = 0; wi < s->watched_count; ++wi) {
-                                const char *wp = s->watched[wi];
+                            if (!s->watched.keys) continue;
+                            for (size_t wi = 0; wi < s->watched.cap; ++wi) {
+                                const char *wp = s->watched.keys[wi];
+                                if (!wp) continue;
                                 if (strncmp(wp, dir, dlen) == 0 && (wp[dlen] == '/' || wp[dlen] == '\0')) {
-                                    pi_str_list_add_unique(&s->dirty, &s->dirty_count, &s->dirty_cap, wp);
+                                    pi_dset_add(&s->dirty, wp);
                                 }
                             }
                         }
@@ -1235,7 +1301,7 @@ static void pi_handle_rpc(PiDaemonCtx *ctx, const char *req_json, PiSBuf *resp) 
         for (size_t i = 0; i < arr->count; ++i) {
             if (arr->items[i].type != PJ_STR || !arr->items[i].sval[0]) continue;
             const char *fp = arr->items[i].sval;
-            if (pi_str_list_add_unique(&s->watched, &s->watched_count, &s->watched_cap, fp)) {
+            if (pi_dset_add(&s->watched, fp)) {
                 char dir[PATH_MAX];
                 snprintf(dir, sizeof(dir), "%s", fp);
                 char *sl = strrchr(dir, '/');
@@ -1271,13 +1337,17 @@ static void pi_handle_rpc(PiDaemonCtx *ctx, const char *req_json, PiSBuf *resp) 
         pi_sbuf_adds(resp, "{\"ok\":true,\"overflow\":");
         pi_sbuf_adds(resp, s->overflow ? "true" : "false");
         pi_sbuf_adds(resp, ",\"dirty\":[");
-        for (size_t i = 0; i < s->dirty_count; ++i) {
-            if (i > 0) pi_sbuf_addc(resp, ',');
-            pi_sbuf_json_str(resp, s->dirty[i]);
-            free(s->dirty[i]);
+        bool first_dirty = true;
+        if (s->dirty.keys) {
+            for (size_t i = 0; i < s->dirty.cap; ++i) {
+                if (!s->dirty.keys[i]) continue;
+                if (!first_dirty) pi_sbuf_addc(resp, ',');
+                first_dirty = false;
+                pi_sbuf_json_str(resp, s->dirty.keys[i]);
+            }
         }
         pi_sbuf_adds(resp, "]}");
-        s->dirty_count = 0;
+        pi_dset_clear(&s->dirty);
         s->overflow = false;
         pthread_mutex_unlock(&ctx->watch_mu);
         pi_json_free(&root);
@@ -1582,10 +1652,8 @@ static int pi_run_daemon_server(const char *blob_root, const char *sock_path, in
     for (size_t i = 0; i < ctx.dir_count; ++i) free(ctx.dirs[i].dir);
     free(ctx.dirs);
     for (size_t i = 0; i < ctx.session_count; ++i) {
-        for (size_t j = 0; j < ctx.sessions[i].watched_count; ++j) free(ctx.sessions[i].watched[j]);
-        free(ctx.sessions[i].watched);
-        for (size_t j = 0; j < ctx.sessions[i].dirty_count; ++j) free(ctx.sessions[i].dirty[j]);
-        free(ctx.sessions[i].dirty);
+        pi_dset_free(&ctx.sessions[i].watched);
+        pi_dset_free(&ctx.sessions[i].dirty);
         free(ctx.sessions[i].session);
     }
     free(ctx.sessions);

@@ -195,7 +195,7 @@ async function restoreTree(pi: ExtensionAPI, cwd: string, target: string, from: 
   const gitDir = snapshotDir(cwd, storeBase);
   for (const path of [...checkout, ...remove]) {
     const scoped = relative(cwd, resolve(cwd, path));
-    if (scoped.startsWith("..") || isAbsolute(scoped)) throw new Error(`Snapshot path escapes workspace: ${path}`);
+    if (scoped === ".." || scoped.startsWith(`..${sep}`) || isAbsolute(scoped)) throw new Error(`Snapshot path escapes workspace: ${path}`);
   }
   for (const path of remove) rmSync(resolve(cwd, path), { recursive: true, force: true });
   // --literal-pathspecs: file names containing `*`, `?`, `[` or a leading `:`

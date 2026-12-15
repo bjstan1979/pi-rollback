@@ -1856,6 +1856,9 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
       summarize: Type.Optional(Type.Boolean()),
     }),
     async execute(_id, params, _signal, _onUpdate, ctx) {
+      if (params.continuePrompt !== undefined && params.continuePrompt.trim().startsWith("/")) {
+        throw new Error("continuePrompt cannot start with '/'");
+      }
       const query: RollbackArgs = {};
       if (params.targetLabel !== undefined) query.targetLabel = resolveLabelQuery(checkpoints(ctx), params.targetLabel);
       if (params.targetEntryId !== undefined) query.targetEntryId = params.targetEntryId;
@@ -1877,12 +1880,18 @@ export default function rollbackExtension(pi: ExtensionAPI, options: RollbackExt
       const forwarded: RollbackArgs = { targetEntryId: target.resolvedEntryId };
       if (params.continuePrompt !== undefined) forwarded.continuePrompt = params.continuePrompt;
       if (params.summarize !== undefined) forwarded.summarize = params.summarize;
-      await pi.sendUserMessage(`/rollback ${JSON.stringify(forwarded)}`, { deliverAs: "followUp", expandPromptTemplates: true });
+      const previousPending = pendingToolRollback;
       pendingToolRollback = {
         targetLabel: describeCheckpoint(target),
         targetEntryId: target.resolvedEntryId,
         run: agentRun,
       };
+      try {
+        await pi.sendUserMessage(`/rollback ${JSON.stringify(forwarded)}`, { deliverAs: "followUp", expandPromptTemplates: true });
+      } catch (error) {
+        pendingToolRollback = previousPending;
+        throw error;
+      }
       return {
         content: [{ type: "text", text: `Queued rollback to "${describeCheckpoint(target)}". It executes ONLY after your current response finishes (not between tool calls). Do NOT call any more tools — end your response with a brief text message now so the rollback runs immediately.` }],
         details: { ...forwarded, targetLabel: target.label },
