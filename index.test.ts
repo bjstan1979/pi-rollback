@@ -931,6 +931,55 @@ test("run-count rollback crosses intervening automatic turn checkpoints and publ
     createdAt: (run.emitted[0]!.data as { createdAt: number }).createdAt,
   });
 });
+
+test("consecutive runCount=1 rollbacks step back across prior runs without overwriting redo", async () => {
+  const cwd = mkdtempSync(join(tmpdir(), "pi-rollback-consec-run-"));
+  cleanup.push(cwd, snapshotDir(cwd));
+  const fileA = join(cwd, "a.txt");
+  const fileB = join(cwd, "b.txt");
+  writeFileSync(fileA, "orig-a\n");
+  writeFileSync(fileB, "orig-b\n");
+  const run = harness(cwd);
+
+  // Run 1 modifies a.txt
+  await run.handlers.agent_start!({}, run.ctx);
+  await run.handlers.turn_start!({ turnIndex: 0 }, run.ctx);
+  await run.handlers.tool_call!({ toolName: "write", input: { path: fileA } }, run.ctx);
+  writeFileSync(fileA, "mod-a\n");
+  await run.handlers.turn_end!({ turnIndex: 0 }, run.ctx);
+
+  // Run 2 modifies b.txt
+  await run.handlers.agent_start!({}, run.ctx);
+  await run.handlers.turn_start!({ turnIndex: 0 }, run.ctx);
+  await run.handlers.tool_call!({ toolName: "write", input: { path: fileB } }, run.ctx);
+  writeFileSync(fileB, "mod-b\n");
+  await run.handlers.turn_end!({ turnIndex: 0 }, run.ctx);
+
+  // First runCount=1 rolls back Run 2
+  await run.commands.rollback!('{"runCount":1,"requestId":"rb-1"}', run.ctx);
+  assert.equal(readFileSync(fileB, "utf8"), "orig-b\n");
+  assert.equal(readFileSync(fileA, "utf8"), "mod-a\n");
+
+  // Second consecutive runCount=1 steps back to Run 1
+  await run.commands.rollback!('{"runCount":1,"requestId":"rb-2"}', run.ctx);
+  assert.equal(readFileSync(fileA, "utf8"), "orig-a\n");
+  assert.equal(readFileSync(fileB, "utf8"), "orig-b\n");
+  const run1Start = run.activeEntries().find((entry) => entry.customType === "pi-rollback-checkpoint" && entry.data?.label === "rollback-before-1-0");
+  assert.ok(run1Start);
+  assert.equal(run.navigatedTo(), run1Start.id);
+
+  const redoBeforeThird = run.activeEntries().findLast((entry) => entry.customType === "pi-rollback-redo");
+  assert.ok(redoBeforeThird);
+
+  // Third runCount=1 fails cleanly and preserves the existing redo record
+  await run.commands.rollback!('{"runCount":1,"requestId":"rb-3"}', run.ctx);
+  const thirdResult = run.emitted.at(-1)!.data as { requestId: string; ok: boolean; error: string };
+  assert.equal(thirdResult.requestId, "rb-3");
+  assert.equal(thirdResult.ok, false);
+  assert.match(thirdResult.error, /Can roll back at most 0 agent run/);
+  const redoAfterThird = run.activeEntries().findLast((entry) => entry.customType === "pi-rollback-redo");
+  assert.equal(redoAfterThird?.id, redoBeforeThird.id);
+});
 test("failed requested rollback publishes a machine-readable result", async () => {
   const cwd = mkdtempSync(join(tmpdir(), "pi-rollback-result-"));
   cleanup.push(cwd);

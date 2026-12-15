@@ -354,6 +354,23 @@ function presentSelector(value: string | undefined, name: "targetEntryId" | "tar
   return value;
 }
 
+function hasRunActivityAfter(ctx: BranchContext, checkpointEntryId: string): boolean {
+  const entries = activeEntries(ctx);
+  const idx = entries.findIndex((entry) => entry.id === checkpointEntryId);
+  if (idx < 0) return false;
+  for (let i = idx + 1; i < entries.length; i += 1) {
+    const entry = entries[i]!;
+    if (entry.type === "message") return true;
+    if (
+      entry.type === "custom"
+      && (entry.customType === CHECKPOINT_TYPE || entry.customType === MUTATION_TYPE || entry.customType === GAP_TYPE)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function findCheckpoint(ctx: CheckpointContext, args: RollbackArgs): ResolvedCheckpoint {
   const all = resolvedCheckpoints(ctx);
   // Presence is `!== undefined`, not truthiness. `""` / `"  "` must be rejected
@@ -378,6 +395,9 @@ export function findCheckpoint(ctx: CheckpointContext, args: RollbackArgs): Reso
   }
   if (args.runCount !== undefined) {
     const starts = all.filter((checkpoint) => isRunStartLabel(checkpoint.label));
+    if (starts.length > 0 && !hasRunActivityAfter(ctx, starts.at(-1)!.resolvedEntryId)) {
+      starts.pop();
+    }
     const target = starts.length - args.runCount;
     if (!Number.isInteger(args.runCount) || args.runCount < 1 || target < 0) {
       throw new Error(`Can roll back at most ${starts.length} agent run(s)`);
