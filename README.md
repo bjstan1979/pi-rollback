@@ -2,6 +2,8 @@
 
 Global Pi extension for rolling conversation context and workspace files back to an earlier checkpoint.
 
+Current version: **1.0.0** (see `package.json`). As of this version all snapshots run in a single normal Pi layout; the old HCOM sandbox mode described in earlier releases was removed in commit `7b87f3c` ("Remove unused HCOM sandbox paths") and is no longer detected or supported.
+
 ## Install
 
 ```bash
@@ -74,7 +76,7 @@ Rollback never deletes later checkpoints; they remain on the original inactive b
 ### Normal Pi
 
 - `write`, `edit`, and `ts_morph` are journaled by their actual canonical file path, including paths outside Pi's cwd.
-- File contents are deduplicated in `~/.pi/agent/rollback-snapshots/blobs/`.
+- File contents are deduplicated by BLAKE3 digest in the content-addressed Packfile v2 store under `~/.pi/agent/rollback-snapshots/blobs/packs/` (accessed through the local UDS daemon; see `native/pi-rb-pack.h` and `native-store.ts`).
 - On Linux, `bash` runs under the kernel-level `seccomp-cow` pre-write copy-on-write engine (`native/pi-rb-cow.c`, auto-compiled and cached by content hash under `~/.pi/agent/rollback-snapshots/bin/`):
   - Automatically probes `SECCOMP_RET_USER_NOTIF` (`unotify`) first and falls back to `SECCOMP_RET_TRACE` (`trace`) on hosts with an outer seccomp listener (such as WSL2 `systemd` PID 1), then falls back to OverlayFS if neither seccomp backend is available.
   - Intercepts only mutating filesystem syscalls across the entire process tree (including cross-directory writes and opaque scripts), automatically skipping network mounts (`statfs`), single files above `PI_ROLLBACK_MAX_FILE_BYTES` (default 256 MiB), and bulk mutations above `PI_ROLLBACK_MAX_OVERLAY_FILES` / `PI_ROLLBACK_MAX_OVERLAY_BYTES` (default 50000 files / 2 GiB) with explicit gap warnings. Extra excluded prefixes can be set via `PI_ROLLBACK_IGNORE_PATHS`; set `PI_ROLLBACK_SECCOMP_BASH=0` to disable `seccomp-cow`.
@@ -100,20 +102,11 @@ Use the companion [pi-better-background-tasks adapter](integrations/pi-better-ba
 - The supervisor saves the first pre-image of each intercepted path before allowing the write. It flushes a private per-invocation journal under the session snapshot store and publishes a final report on exit. Watch polls reuse empty slots. Session entries link jobs to their originating branch without copying commands or environment variables. Snapshots use the existing content-addressed blobs and retention policy. A detached runner holds a separate lease.
 - At tool and checkpoint boundaries Pi imports file changes. A running task can span checkpoints. **Rollback stops monitored jobs on the current session branch**, including jobs already running at the target checkpoint, before applying changes. It verifies ownership and waits for final reports. Redo restores files only. Cancelled or failed commands may have written files and are tracked too.
 - Missing evidence, detected overlapping write conflicts or exceeded capture limits block restoration across the affected interval. Terminal gaps appear in the rollback history. Verify the workspace and save a new checkpoint to start a new interval. A live checkpoint samples files individually and cannot provide an atomic database snapshot.
-- Existing jobs launched before activation, SSH hosts, network services, other sessions, excluded paths and writes outside the monitor's syscall coverage remain outside this guarantee. The integration does not change HCOM sandbox mode. Run long commands directly in `bg_task`. Backgrounding a second time inside the command still triggers the shell-exit drain.
-
-### HCOM sandbox
-
-Detected only when `HCOM_WORKER_SANDBOX` is `workspace` or `podman-workspace`; `off` remains normal mode.
-
-- Tracking and restore are strictly cwd-only.
-- Full cwd snapshots cover file tools and shell commands.
-- Session-isolated shadow repositories are stored below `<cwd>/.pi/.rollback-snapshots/` because cwd is the writable sandbox boundary; that directory excludes itself from snapshots.
-- Podman workers use a persistent workspace-private `PI_CODING_AGENT_DIR`; install/copy this extension into that private extension directory before starting the worker. Host-global extensions are not mirrored automatically.
+- Existing jobs launched before activation, SSH hosts, network services, other sessions, excluded paths and writes outside the monitor's syscall coverage remain outside this guarantee. Run long commands directly in `bg_task`. Backgrounding a second time inside the command still triggers the shell-exit drain.
 
 ## Storage lifecycle
 
-Whole session snapshot stores are pruned automatically. Normal Pi prunes session stores under `~/.pi/agent/rollback-snapshots/sessions/` plus legacy direct 24-character hash directories in `~/.pi/agent/rollback-snapshots/`. A sandbox prunes only direct 24-character session directories in its current workspace's `<cwd>/.pi/.rollback-snapshots/`; it never scans other workspaces. Unknown names, files, symlinks (including sandbox layout ancestors), infrastructure directories, active stores, the current session store, and stores referenced anywhere in the loaded session tree are not deletion candidates.
+Session snapshot stores are pruned automatically in the single normal layout under `~/.pi/agent/`: session stores under `~/.pi/agent/rollback-snapshots/sessions/` plus legacy direct 24-character hash directories in `~/.pi/agent/rollback-snapshots/`. Unknown names, files, symlinks, infrastructure directories, active stores, the current session store, and stores referenced anywhere in the loaded session tree are not deletion candidates. (The `mode` field still present in stored checkpoint/lease/delete-intent records and the internal `PruneMode` type are retained only for reading legacy sandbox-format stores; no new sandbox-mode store is ever created.)
 
 The default policy runs on session start and then at most every 6 hours after an agent settles. By default the extension reads these top-level keys from the global Pi settings file (`$PI_CODING_AGENT_DIR/settings.json`, normally `~/.pi/agent/settings.json`). Process environment variables with the same names override file values, which makes one-off launches possible without editing the file.
 
@@ -139,7 +132,7 @@ All numeric settings accept finite non-negative JSON numbers or numeric strings.
 
 Successful shadow-Git captures atomically update store activity. During the migration grace window, pre-feature stores also refresh from nested filesystem activity so an older running extension is not mistaken for an idle store. Per-process leases contain an owner token, PID, Linux process-start identity when available, candidate path, and creation time; multiple live leases can protect the same store. Pruning uses an atomic owner-record lock, reclaims it only when its owner is provably dead, plans all candidate removals before changing the store, revalidates leases/activity before each removal, and atomically quarantines each store in `.trash` before deletion. Quarantine cleanup requires a matching deletion-intent record; unverifiable directories are left untouched. Malformed or unreadable lease, lock, activity, or candidate metadata fails closed rather than weakening protection.
 
-Pruning is deliberately whole-store only: it does not delete checkpoints, Git refs, or Git objects inside a retained session. Reference-safe garbage collection for content-addressed `blobs/` is intentionally deferred, so that shared blob directory can still grow; this release addresses growth from accumulated shadow repositories without risking blobs referenced by journal entries.
+Pruning is whole-store only with respect to retained sessions: it does not delete checkpoints, Git refs, or Git objects inside a session that is kept. The shared content-addressed `blobs/` Packfile v2 store is compacted separately with reference-safe garbage collection (`packGcCompactSync` in `prune.ts`): blobs still referenced by active/leased sessions, by recent sessions, or by manifest/blob fields in the session journal are protected; unreferenced objects are removed by repacking, with a more aggressive waste threshold when the store is over its size cap. GC is skipped entirely if references cannot be scanned or leases cannot be checked, so a verification failure never weakens protection.
 
 Once an inactive session store is pruned, resuming that old conversation does not recreate its historical shadow-Git trees. Conversation navigation may still work, but rollback/redo operations that require those removed workspace snapshots will fail safely. Keep a longer retention window if old sessions must remain fully resumable.
 
@@ -150,7 +143,7 @@ Once an inactive session store is pruned, resuming that old conversation does no
 - Shadow Git excludes `**/.pi/.rollback-snapshots/` and `**/.pi/agent/rollback-snapshots/` at every nesting depth, including old stores in nested worktrees, in addition to the dynamically located snapshot repository/store directories. Dynamic paths are escaped as literal Gitignore paths. Ordinary `sessions/` directories (including `.pi/agent/sessions/`) remain eligible user files; there is no generic sessions exclusion.
 - After staging, every capture checks the raw NUL-delimited `git ls-files -z` listing for reserved rollback-store path components and dynamic store directories. A matching path or malformed listing rejects the capture with an explicit error **before `write-tree` or `update-ref`**, so failed exclusion rules cannot publish a recursive snapshot ref. The shadow index is rebuilt from empty on every capture, removing old tracked store paths. This prevents new recursive snapshots; it does not delete objects or refs from previously contaminated stores.
 - Root restores are reversed if a Git operation, tree navigation, or cancellation interrupts the rollback.
-- A sandbox process refuses checkpoint data targeting paths outside its cwd.
+- Shell snapshot roots that are forbidden (`/`, `$HOME` itself, system/mount containers, and the Pi agent/snapshot directories) are refused even if passed through `PI_ROLLBACK_WORKSPACE_ROOTS`; paths under `$HOME` are treated as unsafe unless explicitly declared as a clean workspace root (see `workspace-roots.ts`).
 
 ## Limits
 
